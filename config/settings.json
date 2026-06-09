@@ -43,14 +43,14 @@
     "atr_period": 14,
     "cusum_threshold": 0.0025,
     "cusum_drift": 0.0001,
-    "meta_model_threshold": 0.60,
+    "meta_model_threshold": 0.55,
     "min_data_points": 500,
     "lookback_bars": 1000
   },
   "ml": {
-    "n_estimators": 100,
+    "n_estimators": 200,
     "max_depth": 10,
-    "min_samples_split": 20,
+    "min_samples_split": 100,
     "random_state": 42,
     "model_path": "models/meta_classifier.pkl",
     "retrain_interval_hours": 168

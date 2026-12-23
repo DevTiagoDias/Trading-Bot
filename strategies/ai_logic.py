@@ -1,16 +1,14 @@
 """
-Lógica de Inteligência Artificial para Trading Quantitativo — v4.0
+Lógica de Inteligência Artificial para Trading Quantitativo — v5.0
 
-Melhorias v4.0
+Melhorias v5.0
 --------------
-• BarrierLabeler unificado importado de data.features (sem duplicação de código).
-• PrimaryStrategy compatível com macd_signal real e geração vetorizada de sinais
-  históricos (generate_signal_series) para verdadeiro Meta-Labeling.
-• MetaLabeler mantém modelos independentes para COMPRA (side=1) e VENDA (side=-1)
-  no mesmo artefato, eliminando o bug onde o treino de VENDA sobrescrevia COMPRA.
-• ALL_FEATURES 100% alinhado com FeatureEngine.ML_FEATURE_COLUMNS (estacionárias).
-• Split cronológico com Purge + Embargo (López de Prado) em vez de shuffle aleatório,
-  eliminando data leakage entre janelas futuras sobrepostas do Triple Barrier.
+• Calibração probabilística temporal (CalibratedClassifierCV com Platt Scaling / Isotonic
+  sobre TimeSeriesSplit com gap de purge), corrigindo a distorção de probabilidades do
+  RandomForest com class_weight para alimentar o Critério de Kelly com p real calibrado.
+• Ordenação cronológica multi-ativo antes da calibração e métrica Brier Score out-of-sample.
+• Extração transparente de feature_importances_ a partir dos estimadores calibrados internos.
+• Modelos independentes para COMPRA (side=1) e VENDA (side=-1) + split Purged/Embargoed.
 """
 
 from datetime import datetime
@@ -20,8 +18,15 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, precision_score, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score,
+    brier_score_loss,
+    precision_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import TimeSeriesSplit
 
 from core.logger import get_logger
 from data.features import BarrierLabeler, FeatureEngine
@@ -71,7 +76,7 @@ class PrimaryStrategy:
         self.adx_threshold = float(adx_threshold)
 
         logger.info(
-            f"PrimaryStrategy v4 Inicializada | "
+            f"PrimaryStrategy v5 Inicializada | "
             f"EMA: {self.ema_period} | RSI: {self.rsi_period} "
             f"({self.rsi_oversold}/{self.rsi_overbought}) | "
             f"ADX mín: {self.adx_threshold} | "
@@ -204,13 +209,13 @@ class PrimaryStrategy:
 
 
 # ---------------------------------------------------------------------------
-# 2. MetaLabeler
+# 2. MetaLabeler com Calibração de Probabilidades
 # ---------------------------------------------------------------------------
 
 class MetaLabeler:
     """
-    Meta-Modelo Random Forest com modelos dedicados por direção (BUY=1 e SELL=-1)
-    e validação temporal Purged/Embargoed sem vazamento de futuro.
+    Meta-Modelo Random Forest Calibrado com modelos dedicados por direção (BUY=1 e SELL=-1),
+    validação temporal Purged/Embargoed e CalibratedClassifierCV (Platt / Isotonic).
     """
 
     ALL_FEATURES: List[str] = list(FeatureEngine.ML_FEATURE_COLUMNS)
@@ -223,14 +228,19 @@ class MetaLabeler:
         min_samples_split: int = 50,
         random_state: int = 42,
         model_path: str = "models/meta_classifier.pkl",
+        calibration_method: Optional[str] = "sigmoid",
     ):
         self.n_estimators = int(n_estimators)
         self.max_depth = int(max_depth)
         self.min_samples_split = int(min_samples_split)
         self.random_state = int(random_state)
         self.model_path = model_path
+        norm_cal = (calibration_method or "none").strip().lower()
+        self.calibration_method: Optional[str] = (
+            norm_cal if norm_cal in ("sigmoid", "isotonic") else None
+        )
 
-        self.models: Dict[int, RandomForestClassifier] = {}
+        self.models: Dict[int, Any] = {}
         self.feature_columns: Optional[List[str]] = None
         self.is_trained: bool = False
         self.last_training_date: Optional[datetime] = None
@@ -238,13 +248,13 @@ class MetaLabeler:
         self._load_model()
 
         logger.info(
-            f"MetaLabeler v4 Configurado | Trees: {self.n_estimators} | "
-            f"Depth: {self.max_depth} | MinSamplesSplit: {self.min_samples_split} | "
+            f"MetaLabeler v5 Configurado | Trees: {self.n_estimators} | "
+            f"Depth: {self.max_depth} | Calibração: {self.calibration_method or 'off'} | "
             f"Path: '{self.model_path}'"
         )
 
     @property
-    def model(self) -> Optional[RandomForestClassifier]:
+    def model(self) -> Optional[Any]:
         """Propriedade de compatibilidade legada."""
         return self.models.get(1) or self.models.get(-1)
 
@@ -257,15 +267,21 @@ class MetaLabeler:
         return self.is_trained
 
     @staticmethod
+    def _extract_timestamps(df: pd.DataFrame) -> np.ndarray:
+        if isinstance(df.index, pd.DatetimeIndex):
+            return df.index.asi8.copy()
+        return np.arange(len(df), dtype=np.int64)
+
+    @staticmethod
     def _purged_chronological_split(
         X: np.ndarray,
         y: np.ndarray,
+        ts: np.ndarray,
         max_bars: int,
         test_size: float = 0.2,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
-        Divide série temporal cronologicamente aplicando Purge + Embargo na fronteira
-        treino/teste para impedir que rótulos de treino usem velas do período de teste.
+        Divide série temporal cronologicamente aplicando Purge + Embargo na fronteira.
         """
         n = len(X)
         split_idx = int(n * (1.0 - test_size))
@@ -275,11 +291,10 @@ class MetaLabeler:
         test_start = min(n - 1, split_idx + max(1, purge_gap // 4))
 
         if test_start <= train_end or (n - test_start) < 10 or train_end < 20:
-            # Fallback cronológico simples em amostras muito pequenas
             train_end = max(1, split_idx - 1)
             test_start = split_idx
 
-        return X[:train_end], X[test_start:], y[:train_end], y[test_start:]
+        return X[:train_end], X[test_start:], y[:train_end], y[test_start:], ts[:train_end]
 
     def _prepare_dataset_split(
         self,
@@ -289,15 +304,15 @@ class MetaLabeler:
         labeler: BarrierLabeler,
         primary_strategy: Optional[PrimaryStrategy] = None,
         test_size: float = 0.2,
-    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
         """
         Gera rótulos Triple Barrier no DataFrame completo de um ativo, filtra pelos
         eventos da PrimaryStrategy (Meta-Labeling real) e aplica split cronológico
         com purge temporal ANTES de concatenar múltiplos ativos.
         """
         labels = labeler.generate_labels(df, side=side)
+        ts_all = self._extract_timestamps(df)
 
-        # Split temporal no índice original de barras (garante purge exato em número de barras)
         n_bars = len(df)
         split_bar = int(n_bars * (1.0 - test_size))
         purge_bars = labeler.max_bars
@@ -317,7 +332,6 @@ class MetaLabeler:
         y_all = labels.values
         valid_mask = ~np.isnan(X_all).any(axis=1) & ~np.isnan(y_all)
 
-        # Filtro de Meta-Labeling: foca nas barras onde a PrimaryStrategy disparou o mesmo side
         event_mask = valid_mask
         if primary_strategy is not None:
             sig_series = primary_strategy.generate_signal_series(df)
@@ -325,7 +339,6 @@ class MetaLabeler:
             if int(primary_mask.sum()) >= self.MIN_SAMPLES_FOR_TRAINING:
                 event_mask = primary_mask
             elif "ema" in df.columns:
-                # Fallback intermediário: filtra pelo regime direcional da EMA
                 regime_mask = valid_mask & (
                     (df["close"].values > df["ema"].values)
                     if side == 1
@@ -338,12 +351,11 @@ class MetaLabeler:
         test_mask = event_mask & is_test_window
 
         if int(train_mask.sum()) < 10 or int(test_mask.sum()) < 5:
-            # Caso extremo em datasets curtos: split cronológico direto sobre event_mask
-            X_ev, y_ev = X_all[event_mask], y_all[event_mask]
+            X_ev, y_ev, ts_ev = X_all[event_mask], y_all[event_mask], ts_all[event_mask]
             if len(X_ev) < 20:
                 return None
             return self._purged_chronological_split(
-                X_ev, y_ev, max_bars=1, test_size=test_size
+                X_ev, y_ev, ts_ev, max_bars=1, test_size=test_size
             )
 
         return (
@@ -351,7 +363,72 @@ class MetaLabeler:
             X_all[test_mask],
             y_all[train_mask],
             y_all[test_mask],
+            ts_all[train_mask],
         )
+
+    def _build_and_fit_classifier(
+        self,
+        X_train: np.ndarray,
+        y_train: np.ndarray,
+        effective_min_split: int,
+        purge_gap: int,
+    ) -> Tuple[Any, bool]:
+        """
+        Ajusta RandomForestClassifier e aplica CalibratedClassifierCV sobre folds
+        temporais estritos (TimeSeriesSplit com gap) quando há variância suficiente
+        em cada fold, garantindo probabilidades fiéis para o Critério de Kelly.
+        """
+        base_rf = RandomForestClassifier(
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            min_samples_split=effective_min_split,
+            random_state=self.random_state,
+            n_jobs=-1,
+            class_weight="balanced_subsample",
+        )
+
+        if self.calibration_method is None or len(X_train) < 80:
+            base_rf.fit(X_train, y_train)
+            return base_rf, False
+
+        # Isotonic exige mais amostras para não superajustar a curva monotônica
+        method = self.calibration_method
+        if method == "isotonic" and len(X_train) < 1000:
+            method = "sigmoid"
+
+        # Tenta 3 folds temporais com purge gap; reduz para 2 folds em datasets menores
+        for n_splits in (3, 2):
+            gap = min(max(1, purge_gap // 2), max(1, len(X_train) // (n_splits * 5)))
+            tscv = TimeSeriesSplit(n_splits=n_splits, gap=gap)
+            try:
+                folds_valid = True
+                for tr_idx, va_idx in tscv.split(X_train):
+                    if (
+                        len(tr_idx) < 20
+                        or len(va_idx) < 10
+                        or len(np.unique(y_train[tr_idx])) < 2
+                        or len(np.unique(y_train[va_idx])) < 2
+                    ):
+                        folds_valid = False
+                        break
+
+                if folds_valid:
+                    cal_clf = CalibratedClassifierCV(
+                        estimator=base_rf,
+                        method=method,
+                        cv=tscv,
+                    )
+                    cal_clf.fit(X_train, y_train)
+                    return cal_clf, True
+            except Exception as e:
+                logger.debug(f"MetaLabeler: fallback de calibração ({n_splits} splits): {e}")
+
+        logger.warning(
+            "MetaLabeler: folds temporais sem ambas as classes para calibração; "
+            "usando RandomForest base."
+        )
+        base_rf.fit(X_train, y_train)
+        return base_rf, False
 
     def train(
         self,
@@ -362,11 +439,12 @@ class MetaLabeler:
         max_bars: int = 20,
         primary_strategy: Optional[PrimaryStrategy] = None,
         datasets: Optional[Sequence[pd.DataFrame]] = None,
+        save_to_disk: bool = True,
     ) -> Dict[str, Any]:
         """
-        Treina o modelo para um lado específico (1=COMPRA ou -1=VENDA) usando um
-        único DataFrame ou uma coleção de DataFrames (múltiplos ativos).
-        Preserva o modelo do lado oposto no disco.
+        Treina e calibra o modelo para um lado específico (1=COMPRA ou -1=VENDA).
+        Quando `save_to_disk=False` (ex.: janelas Walk-Forward do backtest), mantém
+        os modelos apenas em memória sem sobrescrever o arquivo de produção.
         """
         if side not in (1, -1):
             return {"success": False, "error": f"Side inválido: {side}. Use 1 ou -1."}
@@ -382,20 +460,10 @@ class MetaLabeler:
             logger.error(f"MetaLabeler: {msg}")
             return {"success": False, "error": msg}
 
-        # Determina interseção de features disponíveis em todos os datasets
-        if self.feature_columns:
-            candidate_features = [
-                c
-                for c in self.ALL_FEATURES
-                if all(c in d.columns for d in df_list)
-            ]
-            # Se já existe um modelo do outro lado salvo, mantém exatamente as mesmas features
-            if all(
-                all(c in d.columns for d in df_list) for c in self.feature_columns
-            ):
-                available = list(self.feature_columns)
-            else:
-                available = candidate_features
+        if self.feature_columns and all(
+            all(c in d.columns for d in df_list) for c in self.feature_columns
+        ):
+            available = list(self.feature_columns)
         else:
             available = [
                 c for c in self.ALL_FEATURES if all(c in d.columns for d in df_list)
@@ -418,7 +486,13 @@ class MetaLabeler:
             max_bars=max_bars,
         )
 
-        X_train_parts, X_test_parts, y_train_parts, y_test_parts = [], [], [], []
+        X_train_parts, X_test_parts, y_train_parts, y_test_parts, ts_train_parts = (
+            [],
+            [],
+            [],
+            [],
+            [],
+        )
         for single_df in df_list:
             split_res = self._prepare_dataset_split(
                 df=single_df,
@@ -428,11 +502,12 @@ class MetaLabeler:
                 primary_strategy=primary_strategy,
             )
             if split_res is not None:
-                x_tr, x_te, y_tr, y_te = split_res
+                x_tr, x_te, y_tr, y_te, ts_tr = split_res
                 X_train_parts.append(x_tr)
                 X_test_parts.append(x_te)
                 y_train_parts.append(y_tr)
                 y_test_parts.append(y_te)
+                ts_train_parts.append(ts_tr)
 
         if not X_train_parts or not X_test_parts:
             msg = "Amostras insuficientes após filtragem e purge temporal."
@@ -443,8 +518,15 @@ class MetaLabeler:
         X_test = np.vstack(X_test_parts)
         y_train = np.concatenate(y_train_parts)
         y_test = np.concatenate(y_test_parts)
-        total_samples = len(X_train) + len(X_test)
+        ts_train = np.concatenate(ts_train_parts)
 
+        # Ordena globalmente X_train por timestamp para que TimeSeriesSplit respeite
+        # a cronologia real quando múltiplos símbolos são concatenados
+        chron_order = np.argsort(ts_train, kind="mergesort")
+        X_train = X_train[chron_order]
+        y_train = y_train[chron_order]
+
+        total_samples = len(X_train) + len(X_test)
         if total_samples < self.MIN_SAMPLES_FOR_TRAINING:
             msg = (
                 f"Dados insuficientes: {total_samples} amostras "
@@ -459,15 +541,12 @@ class MetaLabeler:
             return {"success": False, "error": msg}
 
         effective_min_split = min(self.min_samples_split, max(4, len(X_train) // 5))
-        clf = RandomForestClassifier(
-            n_estimators=self.n_estimators,
-            max_depth=self.max_depth,
-            min_samples_split=effective_min_split,
-            random_state=self.random_state,
-            n_jobs=-1,
-            class_weight="balanced_subsample",
+        clf, is_calibrated = self._build_and_fit_classifier(
+            X_train=X_train,
+            y_train=y_train,
+            effective_min_split=effective_min_split,
+            purge_gap=max_bars,
         )
-        clf.fit(X_train, y_train)
 
         train_pred = clf.predict(X_train)
         test_pred = clf.predict(X_test)
@@ -475,17 +554,21 @@ class MetaLabeler:
         test_acc = float(accuracy_score(y_test, test_pred))
         test_prec = float(precision_score(y_test, test_pred, zero_division=0))
 
+        classes = list(clf.classes_)
+        pos_idx = classes.index(1) if 1 in classes else (classes.index(1.0) if 1.0 in classes else 1)
+        test_proba = clf.predict_proba(X_test)[:, pos_idx]
+        test_brier = float(brier_score_loss(y_test, test_proba))
+
         test_auc = 0.5
         if len(np.unique(y_test)) == 2:
-            test_proba = clf.predict_proba(X_test)[:, 1]
             test_auc = float(roc_auc_score(y_test, test_proba))
 
         side_label = "COMPRA" if side == 1 else "VENDA"
         logger.info(
-            f"MetaLabeler [{side_label}] treinado | "
+            f"MetaLabeler [{side_label}] treinado | Calibrado: {is_calibrated} | "
             f"Train Acc: {train_acc:.2%} | Test Acc: {test_acc:.2%} | "
             f"Precision: {test_prec:.2%} | ROC-AUC: {test_auc:.3f} | "
-            f"Amostras: {total_samples} (Treino={len(X_train)}, Teste={len(X_test)})"
+            f"Brier: {test_brier:.4f} | Amostras: {total_samples}"
         )
 
         gap = train_acc - test_acc
@@ -497,15 +580,20 @@ class MetaLabeler:
         self.feature_columns = available
         self.models[side] = clf
         self.is_trained = len(self.models) > 0
-        self._save_model()
+        if save_to_disk:
+            self._save_model()
+        else:
+            self.last_training_date = datetime.now()
 
         return {
             "success": True,
             "side": side,
+            "calibrated": is_calibrated,
             "train_accuracy": train_acc,
             "test_accuracy": test_acc,
             "test_precision": test_prec,
             "test_roc_auc": test_auc,
+            "test_brier_score": test_brier,
             "n_samples": total_samples,
             "n_features": len(available),
             "feature_importance": self.get_feature_importance(side=side),
@@ -513,7 +601,7 @@ class MetaLabeler:
 
     def predict_probability(self, df: pd.DataFrame, side: int = 1) -> float:
         """
-        Retorna a probabilidade (0.0 a 1.0) de o sinal do lado `side` (1 ou -1)
+        Retorna a probabilidade calibrada (0.0 a 1.0) de o sinal do lado `side` (1 ou -1)
         atingir Take Profit antes do Stop Loss.
         """
         if not self.is_trained or not self.feature_columns:
@@ -561,14 +649,59 @@ class MetaLabeler:
             logger.error(f"MetaLabeler: erro inesperado na predição: {e}")
             return 0.5
 
+    def predict_probabilities_batch(self, df: pd.DataFrame, side: int = 1) -> pd.Series:
+        """
+        Predição vetorizada em lote para avaliação rápida em motores de Backtesting.
+        """
+        if (
+            not self.is_trained
+            or not self.feature_columns
+            or df is None
+            or df.empty
+            or side not in self.models
+        ):
+            idx = df.index if df is not None else []
+            return pd.Series(0.5, index=idx, dtype=float)
+
+        clf = self.models[side]
+        X = df[self.feature_columns].values.astype(float)
+        valid_rows = ~np.isnan(X).any(axis=1)
+        probs = np.full(len(df), 0.5, dtype=float)
+
+        if valid_rows.any():
+            classes = list(clf.classes_)
+            if 1 in classes or 1.0 in classes:
+                pos_idx = classes.index(1) if 1 in classes else classes.index(1.0)
+                probs[valid_rows] = clf.predict_proba(X[valid_rows])[:, pos_idx]
+
+        return pd.Series(probs, index=df.index, dtype=float)
+
     def get_feature_importance(self, side: int = 1) -> Dict[str, float]:
+        """
+        Extrai importância das features tanto de RandomForest puro quanto de
+        CalibratedClassifierCV (média entre os estimadores calibrados dos folds).
+        """
         clf = self.models.get(side) or self.model
         if not self.is_trained or clf is None or self.feature_columns is None:
             return {}
         try:
+            if hasattr(clf, "feature_importances_"):
+                importances = np.asarray(clf.feature_importances_, dtype=float)
+            elif hasattr(clf, "calibrated_classifiers_"):
+                fold_imps = [
+                    np.asarray(c.estimator.feature_importances_, dtype=float)
+                    for c in clf.calibrated_classifiers_
+                    if hasattr(getattr(c, "estimator", None), "feature_importances_")
+                ]
+                if not fold_imps:
+                    return {}
+                importances = np.mean(fold_imps, axis=0)
+            else:
+                return {}
+
             return {
                 col: float(imp)
-                for col, imp in zip(self.feature_columns, clf.feature_importances_)
+                for col, imp in zip(self.feature_columns, importances)
             }
         except Exception as e:
             logger.error(f"MetaLabeler: erro ao extrair importâncias: {e}")
@@ -579,8 +712,7 @@ class MetaLabeler:
             path = Path(self.model_path)
             path.parent.mkdir(parents=True, exist_ok=True)
 
-            # Se já existe modelo do lado oposto em disco e não na memória, mescla
-            existing_models: Dict[int, RandomForestClassifier] = {}
+            existing_models: Dict[int, Any] = {}
             if path.exists():
                 try:
                     existing_data = joblib.load(path)
@@ -598,8 +730,9 @@ class MetaLabeler:
             payload = {
                 "models": self.models,
                 "feature_columns": self.feature_columns,
+                "calibration_method": self.calibration_method,
                 "trained_at": now.isoformat(),
-                "version": "4.0",
+                "version": "5.0",
             }
             joblib.dump(payload, path)
             self.last_training_date = now
@@ -631,7 +764,6 @@ class MetaLabeler:
                     if v is not None:
                         self.models[int(k)] = v
             elif "model" in data and data["model"] is not None:
-                # Compatibilidade retroativa v3: carrega no slot BUY apenas com aviso
                 logger.warning(
                     "MetaLabeler: modelo legado v3 detectado (único). "
                     "Execute train_model.py para treinar modelos BUY e SELL separados."
@@ -680,7 +812,7 @@ class AITradingLogic:
         self.meta_threshold = float(meta_threshold)
 
         logger.info(
-            f"AITradingLogic v4 Pronta | "
+            f"AITradingLogic v5 Pronta | "
             f"Threshold de Confiança Mínimo: {self.meta_threshold:.1%}"
         )
 
@@ -718,7 +850,7 @@ class AITradingLogic:
 
         logger.info(
             f"Análise Cruzada | Sinal Técnico: {signal['action']} | "
-            f"Confiança IA: {prob:.2%} | Corte Mínimo: {self.meta_threshold:.2%}"
+            f"Probabilidade Calibrada IA: {prob:.2%} | Corte Mínimo: {self.meta_threshold:.2%}"
         )
 
         if prob >= self.meta_threshold:

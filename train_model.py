@@ -141,6 +141,7 @@ async def train_meta_model(
             min_samples_split=ml_config["min_samples_split"],
             random_state=ml_config["random_state"],
             model_path=ml_config["model_path"],
+            calibration_method=ml_config.get("calibration_method", "sigmoid"),
         )
 
         if side == 1:
@@ -169,11 +170,12 @@ async def train_meta_model(
             if metrics.get("success"):
                 accuracies.append(float(metrics["test_accuracy"]))
                 if not silent:
-                    logger.info(f"[{side_name}] Amostras: {metrics['n_samples']}")
+                    logger.info(f"[{side_name}] Amostras: {metrics['n_samples']} | Calibrado: {metrics.get('calibrated')}")
                     logger.info(f"[{side_name}] Acurácia Treino: {metrics['train_accuracy']:.2%}")
                     logger.info(f"[{side_name}] Acurácia Teste (Purged): {metrics['test_accuracy']:.2%}")
                     logger.info(f"[{side_name}] Precisão Teste: {metrics['test_precision']:.2%}")
                     logger.info(f"[{side_name}] ROC-AUC Teste: {metrics['test_roc_auc']:.3f}")
+                    logger.info(f"[{side_name}] Brier Score: {metrics.get('test_brier_score', 0.0):.4f}")
 
                     importances = metrics.get("feature_importance", {})
                     top_5 = sorted(importances.items(), key=lambda x: x[1], reverse=True)[:5]

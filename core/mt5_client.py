@@ -10,6 +10,7 @@ Melhorias desta versão:
 """
 
 import asyncio
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 
@@ -308,6 +309,44 @@ class MT5Client:
                 }
             )
         return position_list
+
+    async def get_daily_realized_pnl(self, magic_number: Optional[int] = None) -> float:
+        """
+        Soma o resultado líquido realizado no dia atual (lucro + comissão + swap + taxas),
+        ignorando movimentações de depósito/saque (DEAL_TYPE_BALANCE).
+        """
+        if not await self.ensure_connected():
+            return 0.0
+
+        now = datetime.now()
+        day_start = datetime(now.year, now.month, now.day, 0, 0, 0)
+        deals = await self.run_mt5(mt5.history_deals_get, day_start, now)
+        if deals is None:
+            return 0.0
+
+        deal_type_buy = getattr(mt5, "DEAL_TYPE_BUY", 0)
+        deal_type_sell = getattr(mt5, "DEAL_TYPE_SELL", 1)
+        valid_entries = {
+            getattr(mt5, "DEAL_ENTRY_OUT", 1),
+            getattr(mt5, "DEAL_ENTRY_INOUT", 2),
+            getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+        }
+
+        realized_pnl = 0.0
+        for deal in deals:
+            if int(getattr(deal, "type", -1)) not in (deal_type_buy, deal_type_sell):
+                continue
+            if int(getattr(deal, "entry", -1)) not in valid_entries:
+                continue
+            if magic_number is not None and int(getattr(deal, "magic", 0)) != int(magic_number):
+                continue
+            realized_pnl += (
+                float(getattr(deal, "profit", 0.0))
+                + float(getattr(deal, "commission", 0.0))
+                + float(getattr(deal, "swap", 0.0))
+                + float(getattr(deal, "fee", 0.0))
+            )
+        return float(realized_pnl)
 
     async def check_connection(self) -> bool:
         if mt5 is None or not self.connected:

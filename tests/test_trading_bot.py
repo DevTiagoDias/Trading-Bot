@@ -540,3 +540,209 @@ def test_trading_bot_process_symbol_end_to_end():
         bot.telegram.send_trade_alert.assert_awaited_once()
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 7. Evoluções Institucionais v5: Calibração, Correlação/Circuit Breaker e Backtest
+# ---------------------------------------------------------------------------
+
+def test_meta_labeler_probability_calibration_and_brier_score(tmp_path):
+    from sklearn.calibration import CalibratedClassifierCV
+
+    model_file = tmp_path / "calibrated_meta.pkl"
+    engine = FeatureEngine(ema_period=50, rsi_period=14, atr_period=14)
+    strategy = PrimaryStrategy(ema_period=50, adx_threshold=10.0)
+
+    df_mixed = engine.create_ml_features(
+        engine.calculate_indicators(_make_synthetic_ohlcv(1100, trend="mixed", seed=123))
+    )
+
+    labeler = MetaLabeler(
+        n_estimators=25,
+        max_depth=4,
+        min_samples_split=10,
+        model_path=str(model_file),
+        calibration_method="sigmoid",
+    )
+
+    metrics = labeler.train(df=df_mixed, side=1, primary_strategy=strategy, save_to_disk=False)
+    assert metrics["success"] is True
+    assert metrics["calibrated"] is True
+    assert isinstance(labeler.models[1], CalibratedClassifierCV)
+    assert 0.0 < metrics["test_brier_score"] < 0.50
+
+    importances = labeler.get_feature_importance(side=1)
+    assert len(importances) == len(FeatureEngine.ML_FEATURE_COLUMNS)
+    assert sum(importances.values()) == pytest.approx(1.0, rel=1e-5)
+
+    batch_probs = labeler.predict_probabilities_batch(df_mixed.iloc[-15:], side=1)
+    assert len(batch_probs) == 15
+    assert ((batch_probs >= 0.0) & (batch_probs <= 1.0)).all()
+
+
+def test_currency_correlation_filter_blocks_usd_concentration_but_allows_hedge():
+    rm = KellyRiskManager(max_currency_exposure=2)
+
+    assert rm.parse_currency_pair("EURUSDm") == ("EUR", "USD")
+    assert rm.parse_currency_pair("USDJPY.ecn") == ("USD", "JPY")
+
+    # Duas posições abertas vendidas em USD: BUY EURUSD (-1 USD) e BUY GBPUSD (-1 USD) -> USD = -2
+    open_positions = [
+        {"ticket": 1, "symbol": "EURUSDm", "type": "BUY", "volume": 0.10},
+        {"ticket": 2, "symbol": "GBPUSD", "type": "BUY", "volume": 0.10},
+    ]
+
+    # 3ª ordem na mesma direção contra o USD (BUY AUDUSD -> USD iria para -3) DEVE ser bloqueada
+    blocked = rm.validate_trade(
+        account_balance=10000.0,
+        account_equity=10000.0,
+        existing_positions=2,
+        max_positions=4,
+        proposed_risk=100.0,
+        symbol="AUDUSD",
+        action="BUY",
+        open_positions_list=open_positions,
+    )
+    assert blocked["approved"] is False
+    assert any(not v["passed"] and v["rule"] == "currency_exposure" for v in blocked["validations"])
+
+    # Ordem a favor do USD (BUY USDJPY -> USD vai de -2 para -1, reduzindo concentração) DEVE ser aprovada
+    allowed_hedge = rm.validate_trade(
+        account_balance=10000.0,
+        account_equity=10000.0,
+        existing_positions=2,
+        max_positions=4,
+        proposed_risk=100.0,
+        symbol="USDJPY",
+        action="BUY",
+        open_positions_list=open_positions,
+    )
+    assert allowed_hedge["approved"] is True
+
+
+def test_daily_loss_circuit_breaker_and_breakeven_management():
+    import asyncio
+    from datetime import datetime
+    from main import TradingBot
+
+    rm = KellyRiskManager(max_daily_loss_pct=5.0)
+    day1 = datetime(2026, 6, 15, 14, 30)
+    day2 = datetime(2026, 6, 16, 9, 0)
+
+    # Dia 1: começou com $10.000, perdeu $350 realizados (saldo $9.650) + $200 flutuantes (equity $9.450) = -5.50%
+    tripped = rm.validate_trade(
+        account_balance=9650.0,
+        account_equity=9450.0,
+        existing_positions=1,
+        max_positions=4,
+        proposed_risk=100.0,
+        daily_realized_pnl=-350.0,
+        current_time=day1,
+    )
+    assert tripped["approved"] is False
+    assert tripped["daily_loss_pct"] == pytest.approx(5.50)
+    assert any(not v["passed"] and v["rule"] == "daily_loss_limit" for v in tripped["validations"])
+
+    # Dia 2: novo dia útil com PnL diário zerado -> libera operações normalmente
+    reset_next_day = rm.validate_trade(
+        account_balance=9650.0,
+        account_equity=9650.0,
+        existing_positions=0,
+        max_positions=4,
+        proposed_risk=100.0,
+        daily_realized_pnl=0.0,
+        current_time=day2,
+    )
+    assert reset_next_day["approved"] is True
+
+    # Testa proteção automática de Break-Even em TradingBot.manage_open_positions
+    async def _run_be():
+        bot = TradingBot("config/settings.json")
+        bot.load_config()
+        magic = bot.config["trading"]["magic_number"]
+
+        modified_calls = []
+        bot.mt5_client = SimpleNamespace(
+            get_positions=AsyncMock(
+                return_value=[
+                    {
+                        "ticket": 9001,
+                        "symbol": "EURUSD",
+                        "type": "BUY",
+                        "price_open": 1.10000,
+                        "price_current": 1.10220,  # +22 pips (> 1.0R de 20 pips)
+                        "sl": 1.09800,             # Risco inicial = 20 pips
+                        "tp": 1.10400,
+                        "magic": magic,
+                    }
+                ]
+            ),
+            get_symbol_info=AsyncMock(return_value={"point": 0.00001, "digits": 5}),
+        )
+        bot.order_manager = SimpleNamespace(
+            modify_position=AsyncMock(
+                side_effect=lambda **kw: (modified_calls.append(kw), {"success": True})[1]
+            )
+        )
+
+        await bot.manage_open_positions()
+        assert len(modified_calls) == 1
+        assert modified_calls[0]["ticket"] == 9001
+        assert modified_calls[0]["new_sl"] == pytest.approx(1.10005)
+
+    asyncio.run(_run_be())
+
+
+def test_walk_forward_backtester_accounts_for_real_costs_and_oos_folds():
+    from backtest import generate_synthetic_multi_symbol_data
+    from backtesting import BacktestConfig, WalkForwardBacktester
+
+    settings = load_settings("config/settings.json")
+    settings["strategy"]["ema_period"] = 50
+    settings["strategy"]["adx_threshold"] = 12.0
+    settings["strategy"]["cusum_threshold"] = 0.0004
+    settings["strategy"]["meta_model_threshold"] = 0.40
+    settings["ml"]["n_estimators"] = 20
+    settings["ml"]["max_depth"] = 4
+    settings["ml"]["min_samples_split"] = 10
+
+    market_data = generate_synthetic_multi_symbol_data(
+        ["EURUSD", "GBPUSD", "USDJPY"], n_bars=900, seed=77
+    )
+
+    cfg_costly = BacktestConfig(
+        initial_balance=10000.0,
+        leverage=100,
+        spread_points=15,
+        slippage_points=4,
+        commission_per_lot=8.0,
+        swap_per_lot_per_day=-3.0,
+        train_window_bars=450,
+        test_window_bars=200,
+        purge_bars=15,
+    )
+    res_costly = WalkForwardBacktester(settings, cfg_costly).run(market_data)
+
+    cfg_zero_cost = BacktestConfig(
+        initial_balance=10000.0,
+        leverage=100,
+        spread_points=0,
+        slippage_points=0,
+        commission_per_lot=0.0,
+        swap_per_lot_per_day=0.0,
+        train_window_bars=450,
+        test_window_bars=200,
+        purge_bars=15,
+    )
+    res_zero = WalkForwardBacktester(settings, cfg_zero_cost).run(market_data)
+
+    assert res_costly.folds_completed >= 1
+    assert res_costly.total_trades >= 1
+    # Identidade contábil exata: saldo final == saldo inicial + soma líquida de todos os trades
+    sum_net_pnl = sum(t["net_pnl"] for t in res_costly.trades)
+    assert res_costly.final_balance == pytest.approx(
+        res_costly.initial_balance + sum_net_pnl, rel=1e-6, abs=1e-4
+    )
+    assert res_costly.total_costs > 0.0
+    assert res_zero.final_balance > res_costly.final_balance
+    assert "RELATÓRIO DE BACKTEST WALK-FORWARD" in res_costly.format_report()

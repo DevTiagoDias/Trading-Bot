@@ -32,7 +32,11 @@
     "min_kelly_exposure": 0.0025,
     "max_kelly_exposure": 0.03,
     "max_drawdown_pct": 15.0,
+    "max_daily_loss_pct": 3.0,
+    "max_currency_exposure": 1,
     "max_margin_usage_pct": 0.35,
+    "breakeven_trigger_r": 1.0,
+    "breakeven_lock_points": 5,
     "stop_loss_atr_multiplier": 1.5,
     "take_profit_atr_multiplier": 2.0
   },
@@ -55,8 +59,19 @@
     "max_depth": 6,
     "min_samples_split": 100,
     "random_state": 42,
+    "calibration_method": "sigmoid",
     "model_path": "models/meta_classifier.pkl",
     "retrain_interval_hours": 168
+  },
+  "backtest": {
+    "initial_balance": 10000.0,
+    "leverage": 100,
+    "spread_points": 12,
+    "slippage_points": 3,
+    "commission_per_lot": 7.0,
+    "swap_per_lot_per_day": -2.5,
+    "train_window_bars": 2500,
+    "test_window_bars": 800
   },
   "logging": {
     "level": "INFO",

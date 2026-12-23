@@ -1,13 +1,11 @@
 """
-Orquestrador Principal do Sistema de Trading Quantitativo.
+Orquestrador Principal do Sistema de Trading Quantitativo Institucional (v5).
 
-Melhorias desta versão:
-- Carregamento seguro de credenciais via .env (load_settings).
-- Processamento estrito sobre velas FECHADAS (iloc[:-1]) com warm-up do CUSUMFilter,
-  eliminando o disparo falso a cada segundo na mesma vela em formação.
-- Validação integrada de margem livre (calc_order_margin) antes do envio da ordem.
-- Retreinamento periódico multi-símbolo (BUY e SELL) sem bloquear o event loop.
-- Shutdown assíncrono limpo e seguro entre threads/sinais do sistema operacional.
+Melhorias v5:
+- Integração de calibração probabilística (MetaLabeler), filtro de correlação cambial
+  por moeda (USD/EUR/JPY/...) e Circuit Breaker de perda máxima diária (realizada + flutuante).
+- Gestão ativa pós-entrada: proteção automática de Break-Even ao atingir gatilho em R.
+- Processamento estrito sobre velas FECHADAS (iloc[:-1]) com warm-up do CUSUMFilter.
 """
 
 import os
@@ -62,7 +60,7 @@ class TradingBot:
         self.last_retrain_check = datetime.now()
 
         logger.info("=" * 80)
-        logger.info("   TRADING BOT QUANTITATIVO v4 - INICIALIZANDO   ")
+        logger.info("   TRADING BOT QUANTITATIVO v5 - INICIALIZANDO   ")
         logger.info("=" * 80)
 
     def load_config(self) -> None:
@@ -122,6 +120,7 @@ class TradingBot:
             min_samples_split=ml_config["min_samples_split"],
             random_state=ml_config["random_state"],
             model_path=ml_config["model_path"],
+            calibration_method=ml_config.get("calibration_method", "sigmoid"),
         )
 
         self.ai_logic = AITradingLogic(
@@ -139,6 +138,8 @@ class TradingBot:
             max_kelly_exposure=r_config["max_kelly_exposure"],
             max_drawdown_pct=r_config.get("max_drawdown_pct", 20.0),
             max_margin_usage_pct=r_config.get("max_margin_usage_pct", 0.50),
+            max_daily_loss_pct=r_config.get("max_daily_loss_pct", 5.0),
+            max_currency_exposure=r_config.get("max_currency_exposure", 2),
         )
 
         trading_config = self.config["trading"]
@@ -167,9 +168,7 @@ class TradingBot:
                 )
             await self.telegram.send_startup_message(balance=account_info["balance"])
 
-        # Garante que modelos BUY e SELL existam antes de entrar no loop operacional
         await self.check_and_retrain_model()
-
         logger.info("✓ Setup concluído.")
 
     async def check_and_retrain_model(self) -> None:
@@ -192,10 +191,10 @@ class TradingBot:
                     should_retrain = True
 
             if should_retrain:
-                logger.info("Iniciando treinamento/atualização automática dos modelos BUY e SELL...")
+                logger.info("Iniciando treinamento/calibração automática dos modelos BUY e SELL...")
                 if self.telegram:
                     await self.telegram.send_message(
-                        "⚙️ <b>Manutenção:</b> Atualizando modelos de IA (COMPRA e VENDA)..."
+                        "⚙️ <b>Manutenção:</b> Calibrando modelos de IA (COMPRA e VENDA)..."
                     )
 
                 result = await train_meta_model(
@@ -210,11 +209,64 @@ class TradingBot:
                     self.meta_labeler.reload()
                     if self.telegram:
                         await self.telegram.send_message(
-                            f"✅ <b>IA Atualizada!</b>\n"
+                            f"✅ <b>IA Atualizada e Calibrada!</b>\n"
                             f"Acurácia Out-of-Sample: {result['acc']:.1%}"
                         )
         except Exception as e:
             logger.error(f"Erro no retreinamento automático: {e}", exc_info=True)
+
+    async def manage_open_positions(self) -> None:
+        """
+        Gestão ativa pós-entrada: move Stop Loss para Break-Even (+ buffer em pontos)
+        quando o lucro flutuante atinge `breakeven_trigger_r` vezes o risco inicial.
+        """
+        if not (self.mt5_client and self.order_manager):
+            return
+
+        r_cfg = self.config.get("risk", {})
+        trigger_r = float(r_cfg.get("breakeven_trigger_r", 0.0))
+        lock_points = int(r_cfg.get("breakeven_lock_points", 5))
+        if trigger_r <= 0.0:
+            return
+
+        magic = int(self.config["trading"]["magic_number"])
+        positions = await self.mt5_client.get_positions()
+        for pos in positions:
+            try:
+                if int(pos.get("magic", 0)) != magic:
+                    continue
+                sl = float(pos.get("sl", 0.0))
+                tp = float(pos.get("tp", 0.0))
+                open_p = float(pos.get("price_open", 0.0))
+                curr_p = float(pos.get("price_current", 0.0))
+                if sl <= 0.0 or open_p <= 0.0 or curr_p <= 0.0:
+                    continue
+
+                sym = str(pos["symbol"])
+                is_buy = str(pos.get("type", "")).upper() == "BUY"
+
+                if is_buy and sl < open_p:
+                    initial_risk = open_p - sl
+                    if initial_risk > 0 and (curr_p - open_p) >= trigger_r * initial_risk:
+                        sym_info = await self.mt5_client.get_symbol_info(sym)
+                        point = float(sym_info["point"]) if sym_info else 0.00001
+                        new_sl = open_p + (lock_points * point)
+                        if new_sl < curr_p:
+                            await self.order_manager.modify_position(
+                                ticket=int(pos["ticket"]), new_sl=new_sl, new_tp=tp
+                            )
+                elif (not is_buy) and sl > open_p:
+                    initial_risk = sl - open_p
+                    if initial_risk > 0 and (open_p - curr_p) >= trigger_r * initial_risk:
+                        sym_info = await self.mt5_client.get_symbol_info(sym)
+                        point = float(sym_info["point"]) if sym_info else 0.00001
+                        new_sl = open_p - (lock_points * point)
+                        if new_sl > curr_p:
+                            await self.order_manager.modify_position(
+                                ticket=int(pos["ticket"]), new_sl=new_sl, new_tp=tp
+                            )
+            except Exception as e:
+                logger.debug(f"Erro ao gerenciar break-even da posição {pos.get('ticket')}: {e}")
 
     @measure_time
     async def process_symbol(self, symbol: str) -> None:
@@ -231,7 +283,6 @@ class TradingBot:
             lookback = int(self.config["strategy"]["lookback_bars"])
             min_points = int(self.config["strategy"]["min_data_points"])
 
-            # Solicita lookback + 1 barras e descarta a última (vela atual ainda aberta)
             raw_df = await self.mt5_client.get_rates(symbol, timeframe, lookback + 1)
             if raw_df is None or len(raw_df) < min_points + 1:
                 return
@@ -240,7 +291,6 @@ class TradingBot:
             last_timestamp = df_closed.index[-1]
             cusum = self.cusum_filters[symbol]
 
-            # Se a vela fechada já foi processada, encerra imediatamente (custo zero)
             if (
                 cusum.is_warmed_up
                 and cusum.last_timestamp is not None
@@ -252,7 +302,6 @@ class TradingBot:
                 df_closed["close"] / df_closed["close"].shift(1).replace(0.0, np.nan)
             ).fillna(0.0)
 
-            # Na primeira leitura após boot, aquece sp/sn sem disparar sinais passados
             if not cusum.is_warmed_up:
                 cusum.warmup(log_returns)
                 return
@@ -264,7 +313,6 @@ class TradingBot:
 
             logger.info(f"{symbol}: ⚡ EVENTO CUSUM em vela fechada [{last_timestamp}] ({direction})")
 
-            # Mantém o CUSUM sincronizado acima, mas evita empilhar ordens no mesmo par
             existing_positions = await self.mt5_client.get_positions(symbol)
             if existing_positions:
                 logger.debug(f"{symbol}: posição já aberta, ignorando novo sinal.")
@@ -276,7 +324,7 @@ class TradingBot:
 
             logger.info(
                 f"{symbol}: ✓ SINAL {signal_data['action']} APROVADO! "
-                f"Prob IA: {signal_data['meta_probability']:.2%}"
+                f"Prob Calibrada IA: {signal_data['meta_probability']:.2%}"
             )
 
             account_info = await self.mt5_client.get_account_info()
@@ -314,6 +362,12 @@ class TradingBot:
                 else None
             )
             all_positions = await self.mt5_client.get_positions()
+
+            daily_pnl: Optional[float] = None
+            get_daily_fn = getattr(self.mt5_client, "get_daily_realized_pnl", None)
+            if callable(get_daily_fn):
+                daily_pnl = await get_daily_fn()
+
             risk_validation = self.risk_manager.validate_trade(
                 account_balance=account_info["balance"],
                 account_equity=account_info["equity"],
@@ -322,6 +376,10 @@ class TradingBot:
                 proposed_risk=position_size["risk_amount"],
                 margin_free=account_info.get("margin_free"),
                 required_margin=required_margin,
+                symbol=symbol,
+                action=signal_data["action"],
+                open_positions_list=all_positions,
+                daily_realized_pnl=daily_pnl,
             )
 
             if not risk_validation["approved"]:
@@ -375,6 +433,8 @@ class TradingBot:
                     await self.check_and_retrain_model()
                     self.last_retrain_check = datetime.now()
 
+                await self.manage_open_positions()
+
                 for symbol in self.symbols:
                     if not self.running:
                         break
@@ -390,7 +450,6 @@ class TradingBot:
                 await asyncio.sleep(5.0)
 
     def request_stop(self) -> None:
-        """Sinaliza parada segura do loop principal (seguro para handlers de sinal OS)."""
         self.running = False
 
     async def run(self) -> None:

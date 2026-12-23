@@ -1,26 +1,32 @@
 """
-Gestão de Risco Quantitativa com Critério de Kelly Fracionário e Controle de Margem.
+Gestão de Risco Institucional: Critério de Kelly, Teto de Margem, Correlação Cambial
+e Circuit Breaker de Perda Diária.
 
-Melhorias desta versão:
-- Bloqueia operação quando Kelly <= 0 (expectativa matemática negativa), em vez de
-  forçar exposição mínima com edge negativo.
-- Arredondamento exato para baixo (Decimal ROUND_DOWN) no step do lote, evitando
-  erros de ponto flutuante IEEE-754 (ex.: 0.030000000000000002) e violação de teto de risco.
-- Limitação automática do volume pela margem livre disponível (evita Erro 10019: No money).
-- Limite de drawdown configurável.
+Melhorias v5.0:
+- Filtro de Exposição Líquida por Moeda (evita superexposição correlacionada em USD/EUR/JPY).
+- Daily Loss Circuit Breaker (bloqueia novas entradas ao atingir perda máxima diária,
+  combinando PnL realizado do dia + PnL flutuante aberto).
+- Bloqueio automático quando Kelly <= 0, teto por margem livre e precisão Decimal exata.
 """
 
+from datetime import date, datetime
 from decimal import Decimal, ROUND_DOWN
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from core.logger import get_logger
 
 logger = get_logger(__name__)
 
+KNOWN_CURRENCY_CODES = {
+    "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD",
+    "XAU", "XAG", "BTC", "ETH", "CNH", "SEK", "NOK", "SGD",
+    "MXN", "ZAR", "HKD", "TRY", "PLN", "BRL",
+}
+
 
 class KellyRiskManager:
     """
-    Gestor de risco baseado no Critério de Kelly Fracionário:
-        f* = (p * b - q) / b
+    Gestor de risco de portfólio baseado no Critério de Kelly Fracionário,
+    controle de margem, correlação cambial e circuit breaker diário.
     """
 
     def __init__(
@@ -32,6 +38,8 @@ class KellyRiskManager:
         max_kelly_exposure: float = 0.05,
         max_drawdown_pct: float = 20.0,
         max_margin_usage_pct: float = 0.50,
+        max_daily_loss_pct: float = 5.0,
+        max_currency_exposure: int = 2,
     ):
         self.kelly_fraction = float(kelly_fraction)
         self.max_risk_per_trade = float(max_risk_per_trade)
@@ -40,14 +48,170 @@ class KellyRiskManager:
         self.max_kelly_exposure = float(max_kelly_exposure)
         self.max_drawdown_pct = float(max_drawdown_pct)
         self.max_margin_usage_pct = float(max_margin_usage_pct)
+        self.max_daily_loss_pct = float(max_daily_loss_pct)
+        self.max_currency_exposure = int(max_currency_exposure)
+
+        self._daily_anchor_date: Optional[date] = None
+        self._daily_start_equity: Optional[float] = None
 
         logger.info(
-            f"KellyRiskManager inicializado | "
-            f"Fração: {self.kelly_fraction:.2f} | "
+            f"KellyRiskManager v5 inicializado | "
+            f"Kelly: {self.kelly_fraction:.2f} | "
             f"Max Risk/Trade: {self.max_risk_per_trade:.1%} | "
-            f"Max Drawdown: {self.max_drawdown_pct:.1f}% | "
-            f"Max Margem/Trade: {self.max_margin_usage_pct:.0%}"
+            f"Max Daily Loss: {self.max_daily_loss_pct:.1f}% | "
+            f"Max Exposição/Moeda: ±{self.max_currency_exposure}"
         )
+
+    # ------------------------------------------------------------------
+    # Correlação / Exposição Líquida por Moeda
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def parse_currency_pair(symbol: str) -> Optional[Tuple[str, str]]:
+        """
+        Extrai (moeda_base, moeda_cotação) de símbolos Forex/Metais,
+        ignorando sufixos de corretora (ex.: 'EURUSDm', 'USDJPY.ecn' -> ('USD', 'JPY')).
+        """
+        if not symbol:
+            return None
+        letters_only = "".join(ch for ch in symbol.strip() if ch.isalpha())
+        if len(letters_only) < 6:
+            return None
+        prefix = letters_only[:6].upper()
+        base, quote = prefix[:3], prefix[3:6]
+        if base == quote:
+            return None
+        if base in KNOWN_CURRENCY_CODES and quote in KNOWN_CURRENCY_CODES:
+            return base, quote
+        # Aceita par de 6 letras totalmente maiúsculas no símbolo original (ex.: EURUSD.r)
+        raw_head = symbol.strip()[:6]
+        if len(raw_head) == 6 and raw_head.isalpha() and raw_head.isupper():
+            return raw_head[:3], raw_head[3:6]
+        return None
+
+    @classmethod
+    def calculate_currency_exposures(
+        cls, open_positions: Sequence[Dict[str, Any]]
+    ) -> Dict[str, int]:
+        """
+        Calcula a exposição direcional líquida em unidades de posição por moeda.
+        Ex.: BUY EURUSD (+1 EUR, -1 USD) + BUY GBPUSD (+1 GBP, -1 USD) -> USD = -2.
+        """
+        exposures: Dict[str, int] = {}
+        for pos in open_positions or ():
+            sym = str(pos.get("symbol", "") if isinstance(pos, dict) else getattr(pos, "symbol", ""))
+            pair = cls.parse_currency_pair(sym)
+            if pair is None:
+                continue
+            p_type = pos.get("type") if isinstance(pos, dict) else getattr(pos, "type", None)
+            is_buy = (
+                p_type.strip().upper() == "BUY"
+                if isinstance(p_type, str)
+                else int(p_type or 0) == 0
+            )
+            sign = 1 if is_buy else -1
+            base, quote = pair
+            exposures[base] = exposures.get(base, 0) + sign
+            exposures[quote] = exposures.get(quote, 0) - sign
+        return exposures
+
+    def check_currency_exposure(
+        self,
+        symbol: str,
+        action: str,
+        open_positions: Sequence[Dict[str, Any]],
+    ) -> Tuple[bool, str, Dict[str, int]]:
+        """
+        Verifica se a nova ordem aumentaria a concentração direcional em alguma moeda
+        acima de `max_currency_exposure`. Operações que reduzem exposição (hedge) são permitidas.
+        """
+        current = self.calculate_currency_exposures(open_positions)
+        if self.max_currency_exposure <= 0:
+            return True, "Filtro cambial desativado", current
+
+        pair = self.parse_currency_pair(symbol)
+        if pair is None:
+            return True, f"Símbolo {symbol} fora da grade cambial", current
+
+        base, quote = pair
+        sign = 1 if action.strip().upper() == "BUY" else -1
+        cur_base = current.get(base, 0)
+        cur_quote = current.get(quote, 0)
+        new_base = cur_base + sign
+        new_quote = cur_quote - sign
+
+        if abs(new_base) > self.max_currency_exposure and abs(new_base) > abs(cur_base):
+            return (
+                False,
+                f"Concentração máxima em {base} atingida ({cur_base:+d} -> {new_base:+d}, limite ±{self.max_currency_exposure})",
+                current,
+            )
+
+        if abs(new_quote) > self.max_currency_exposure and abs(new_quote) > abs(cur_quote):
+            return (
+                False,
+                f"Concentração máxima em {quote} atingida ({cur_quote:+d} -> {new_quote:+d}, limite ±{self.max_currency_exposure})",
+                current,
+            )
+
+        return (
+            True,
+            f"Exposição cambial OK ({base}:{new_base:+d}, {quote}:{new_quote:+d})",
+            current,
+        )
+
+    # ------------------------------------------------------------------
+    # Circuit Breaker Diário (Perda Realizada + Flutuante do Dia)
+    # ------------------------------------------------------------------
+
+    def evaluate_daily_loss(
+        self,
+        account_balance: float,
+        account_equity: float,
+        daily_realized_pnl: Optional[float] = None,
+        current_time: Optional[datetime] = None,
+    ) -> Tuple[bool, float, str]:
+        """
+        Avalia perda acumulada no dia (realizada + flutuante).
+        Retorna (aprovado, daily_loss_pct, mensagem).
+        """
+        if self.max_daily_loss_pct <= 0.0:
+            return True, 0.0, "Circuit breaker diário desativado"
+
+        now_dt = current_time or datetime.now()
+        today = now_dt.date() if isinstance(now_dt, datetime) else now_dt
+
+        if self._daily_anchor_date != today or self._daily_start_equity is None:
+            self._daily_anchor_date = today
+            if daily_realized_pnl is not None:
+                self._daily_start_equity = max(account_balance - daily_realized_pnl, 1e-9)
+            else:
+                self._daily_start_equity = max(account_balance, account_equity, 1e-9)
+
+        if daily_realized_pnl is not None:
+            start_ref = max(account_balance - float(daily_realized_pnl), 1e-9)
+            floating_pnl = account_equity - account_balance
+            total_daily_pnl = float(daily_realized_pnl) + floating_pnl
+        else:
+            start_ref = max(self._daily_start_equity, 1e-9)
+            total_daily_pnl = account_equity - start_ref
+
+        daily_loss_pct = max(0.0, (-total_daily_pnl / start_ref) * 100.0)
+        if daily_loss_pct >= self.max_daily_loss_pct:
+            return (
+                False,
+                daily_loss_pct,
+                (
+                    f"Circuit Breaker Diário acionado: perda do dia {daily_loss_pct:.2f}% "
+                    f">= limite {self.max_daily_loss_pct:.1f}%"
+                ),
+            )
+
+        return True, daily_loss_pct, f"Perda diária: {daily_loss_pct:.2f}%"
+
+    # ------------------------------------------------------------------
+    # Dimensionamento de Kelly e Validação Multi-Camada
+    # ------------------------------------------------------------------
 
     def calculate_kelly_fraction(
         self,
@@ -96,7 +260,7 @@ class KellyRiskManager:
         margin_per_lot: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Calcula volume em lotes respeitando Kelly, risco máximo por trade,
+        Calcula volume em lotes respeitando Kelly calibrado, risco máximo por trade,
         step/limites da corretora e margem livre disponível.
         """
         if account_balance <= 0.0:
@@ -158,7 +322,6 @@ class KellyRiskManager:
         volume = self._floor_to_step(raw_volume, volume_step)
 
         if volume < volume_min:
-            # Permite volume_min apenas se ele não violar o risco máximo permitido
             min_lot_risk = volume_min * risk_for_one_lot
             if min_lot_risk <= max_risk_amount:
                 volume = volume_min
@@ -199,9 +362,14 @@ class KellyRiskManager:
         proposed_risk: float,
         margin_free: Optional[float] = None,
         required_margin: Optional[float] = None,
+        symbol: Optional[str] = None,
+        action: Optional[str] = None,
+        open_positions_list: Optional[Sequence[Dict[str, Any]]] = None,
+        daily_realized_pnl: Optional[float] = None,
+        current_time: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """
-        Valida limites globais da conta antes do envio da ordem.
+        Valida limites globais da conta e do portfólio antes do envio da ordem.
         """
         if account_balance <= 0.0:
             return {
@@ -215,9 +383,10 @@ class KellyRiskManager:
                 ],
                 "drawdown": 100.0,
                 "risk_percentage": 0.0,
+                "daily_loss_pct": 0.0,
             }
 
-        validations = []
+        validations: List[Dict[str, Any]] = []
 
         # 1. Máximo de posições simultâneas
         pos_ok = existing_positions < max_positions
@@ -248,7 +417,22 @@ class KellyRiskManager:
             }
         )
 
-        # 3. Risco por operação (com tolerância numérica de 1e-6)
+        # 3. Circuit Breaker de Perda Diária
+        daily_ok, daily_loss_pct, daily_msg = self.evaluate_daily_loss(
+            account_balance=account_balance,
+            account_equity=account_equity,
+            daily_realized_pnl=daily_realized_pnl,
+            current_time=current_time,
+        )
+        validations.append(
+            {
+                "rule": "daily_loss_limit",
+                "passed": daily_ok,
+                "message": daily_msg,
+            }
+        )
+
+        # 4. Risco por operação
         risk_pct = (proposed_risk / account_balance) * 100.0
         max_risk_pct = self.max_risk_per_trade * 100.0
         risk_ok = risk_pct <= (max_risk_pct + 1e-6)
@@ -264,7 +448,7 @@ class KellyRiskManager:
             }
         )
 
-        # 4. Equity positivo
+        # 5. Equity positivo
         eq_ok = account_equity > 0.0
         validations.append(
             {
@@ -274,7 +458,7 @@ class KellyRiskManager:
             }
         )
 
-        # 5. Margem livre (quando informada)
+        # 6. Margem livre (quando informada)
         if margin_free is not None and required_margin is not None:
             margin_ok = margin_free >= required_margin and margin_free > 0.0
             validations.append(
@@ -289,9 +473,24 @@ class KellyRiskManager:
                 }
             )
 
+        # 7. Exposição cambial correlacionada por moeda (ex.: concentração em USD)
+        if symbol and action and open_positions_list is not None:
+            ccy_ok, ccy_msg, _ = self.check_currency_exposure(
+                symbol=symbol,
+                action=action,
+                open_positions=open_positions_list,
+            )
+            validations.append(
+                {
+                    "rule": "currency_exposure",
+                    "passed": ccy_ok,
+                    "message": ccy_msg,
+                }
+            )
+
         all_passed = all(v["passed"] for v in validations)
         if all_passed:
-            logger.info("✓ Validação de risco APROVADA")
+            logger.info("✓ Validação de risco de portfólio APROVADA")
         else:
             failed = [v["message"] for v in validations if not v["passed"]]
             logger.warning(f"✗ Validação de risco REJEITADA: {', '.join(failed)}")
@@ -301,14 +500,11 @@ class KellyRiskManager:
             "validations": validations,
             "drawdown": drawdown,
             "risk_percentage": risk_pct,
+            "daily_loss_pct": daily_loss_pct,
         }
 
     @staticmethod
     def _floor_to_step(value: float, step: float) -> float:
-        """
-        Arredonda o volume para baixo no múltiplo exato de `step` usando Decimal,
-        eliminando imprecisões binárias de float e nunca excedendo o risco alvo.
-        """
         if step <= 0.0:
             return max(0.0, float(value))
         if value <= 0.0:
@@ -320,7 +516,6 @@ class KellyRiskManager:
         return float(steps_count * d_step)
 
     def _round_to_step(self, value: float, step: float) -> float:
-        """Alias mantido por compatibilidade."""
         return self._floor_to_step(value, step)
 
     @staticmethod

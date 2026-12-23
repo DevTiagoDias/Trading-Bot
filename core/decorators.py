@@ -44,7 +44,8 @@ def singleton(cls: type[T]) -> type[T]:
             logger.info(f"Criando instância Singleton de {cls.__name__}")
             instances[cls] = cls(*args, **kwargs)
         return instances[cls]
-    
+
+    get_instance.reset_instance = lambda: instances.pop(cls, None)  # type: ignore[attr-defined]
     return get_instance
 
 

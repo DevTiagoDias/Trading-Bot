@@ -1,34 +1,41 @@
 """
-Orquestrador Principal do Sistema de Trading Institucional.
+Orquestrador Principal do Sistema de Trading Quantitativo.
 
-Melhorias Sênior nesta versão:
-- Anti-Starvation: Gestão otimizada do Event Loop para priorizar o Telegram.
-- Redução de Latência: Micro-pausas assíncronas para processamento paralelo real.
+Melhorias desta versão:
+- Carregamento seguro de credenciais via .env (load_settings).
+- Processamento estrito sobre velas FECHADAS (iloc[:-1]) com warm-up do CUSUMFilter,
+  eliminando o disparo falso a cada segundo na mesma vela em formação.
+- Validação integrada de margem livre (calc_order_margin) antes do envio da ordem.
+- Retreinamento periódico multi-símbolo (BUY e SELL) sem bloquear o event loop.
+- Shutdown assíncrono limpo e seguro entre threads/sinais do sistema operacional.
 """
 
-# --- FILTRO DE AVISOS (CRÍTICO PARA LIMPEZA DO TERMINAL) ---
-import warnings
 import os
+import warnings
 
 os.environ["PYTHONWARNINGS"] = "ignore"
 warnings.filterwarnings("ignore", message=".*sklearn.utils.parallel.delayed.*")
 warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
-# -----------------------------------------------------------
 
 import asyncio
-import json
 import signal
 import sys
-from pathlib import Path
-from typing import Dict, Any, Optional, List
 from datetime import datetime
-import time # Adicionado para medição precisa
+from typing import Any, Dict, List, Optional
+import numpy as np
 
-from core import configure_logging_from_config, get_logger, MT5Client, measure_time, TelegramBot
-from data.features import FeatureEngine, CUSUMFilter
-from strategies.ai_logic import PrimaryStrategy, MetaLabeler, AITradingLogic
-from risk.manager import KellyRiskManager
+from core import (
+    MT5Client,
+    TelegramBot,
+    configure_logging_from_config,
+    get_logger,
+    load_settings,
+    measure_time,
+)
+from data.features import CUSUMFilter, FeatureEngine
 from execution.order_manager import OrderManager
+from risk.manager import KellyRiskManager
+from strategies.ai_logic import AITradingLogic, MetaLabeler, PrimaryStrategy
 from train_model import train_meta_model
 
 logger = get_logger(__name__)
@@ -40,7 +47,7 @@ class TradingBot:
         self.config: Dict[str, Any] = {}
         self.running = False
         self.telegram_task: Optional[asyncio.Task] = None
-        
+
         self.mt5_client: Optional[MT5Client] = None
         self.feature_engine: Optional[FeatureEngine] = None
         self.cusum_filters: Dict[str, CUSUMFilter] = {}
@@ -50,286 +57,388 @@ class TradingBot:
         self.risk_manager: Optional[KellyRiskManager] = None
         self.order_manager: Optional[OrderManager] = None
         self.telegram: Optional[TelegramBot] = None
-        
+
         self.symbols: List[str] = []
-        self.active_positions: Dict[str, Any] = {}
         self.last_retrain_check = datetime.now()
-        
+
         logger.info("=" * 80)
-        logger.info("   TRADING BOT INSTITUCIONAL - INICIALIZANDO   ")
+        logger.info("   TRADING BOT QUANTITATIVO v4 - INICIALIZANDO   ")
         logger.info("=" * 80)
-    
+
     def load_config(self) -> None:
         try:
-            if not os.path.exists(self.config_path):
-                raise FileNotFoundError(f"Arquivo de configuração não encontrado: {self.config_path}")
-            with open(self.config_path, 'r', encoding='utf-8') as f:
-                self.config = json.load(f)
-            logger.info("Configurações carregadas.")
+            self.config = load_settings(self.config_path)
+            logger.info("Configurações carregadas com sucesso.")
         except Exception as e:
             logger.critical(f"Erro ao carregar configurações: {e}")
             raise
-    
+
     async def setup(self) -> None:
         logger.info("Iniciando setup dos componentes...")
         configure_logging_from_config(self.config_path)
         self.load_config()
-        
-        tg_config = self.config.get('telegram', {'enabled': False})
-        self.telegram = TelegramBot(
-            token=tg_config.get('token', ''),
-            chat_id=tg_config.get('chat_id', ''),
-            enabled=tg_config.get('enabled', False)
-        )
-        
-        mt5_config = self.config['mt5']
+
+        mt5_config = self.config["mt5"]
         self.mt5_client = MT5Client(
-            login=mt5_config['login'],
-            password=mt5_config['password'],
-            server=mt5_config['server'],
-            timeout=mt5_config['timeout'],
-            path=mt5_config.get('path', '')
+            login=mt5_config["login"],
+            password=mt5_config["password"],
+            server=mt5_config["server"],
+            timeout=mt5_config.get("timeout", 60000),
+            path=mt5_config.get("path", ""),
         )
-        
+
         if not await self.mt5_client.connect():
             raise ConnectionError("Falha crítica ao conectar com MetaTrader 5")
-        
-        st_config = self.config['strategy']
+
+        st_config = self.config["strategy"]
         self.feature_engine = FeatureEngine(
-            ema_period=st_config['ema_period'],
-            rsi_period=st_config['rsi_period'],
-            atr_period=st_config['atr_period']
+            ema_period=st_config["ema_period"],
+            rsi_period=st_config["rsi_period"],
+            atr_period=st_config["atr_period"],
         )
-        
-        self.symbols = self.config['trading']['symbols']
+
+        self.symbols = list(self.config["trading"]["symbols"])
         for symbol in self.symbols:
             self.cusum_filters[symbol] = CUSUMFilter(
-                threshold=st_config['cusum_threshold'],
-                drift=st_config['cusum_drift']
+                threshold=st_config["cusum_threshold"],
+                drift=st_config["cusum_drift"],
             )
-        
-        r_config = self.config['risk']
+
+        r_config = self.config["risk"]
         self.primary_strategy = PrimaryStrategy(
-            ema_period=st_config['ema_period'],
-            rsi_period=st_config['rsi_period'],
-            rsi_overbought=st_config['rsi_overbought'],
-            rsi_oversold=st_config['rsi_oversold'],
-            sl_atr_mult=r_config['stop_loss_atr_multiplier'],
-            tp_atr_mult=r_config['take_profit_atr_multiplier']
+            ema_period=st_config["ema_period"],
+            rsi_period=st_config["rsi_period"],
+            rsi_overbought=st_config["rsi_overbought"],
+            rsi_oversold=st_config["rsi_oversold"],
+            sl_atr_mult=r_config["stop_loss_atr_multiplier"],
+            tp_atr_mult=r_config["take_profit_atr_multiplier"],
+            adx_threshold=st_config.get("adx_threshold", 20.0),
         )
-        
-        ml_config = self.config['ml']
+
+        ml_config = self.config["ml"]
         self.meta_labeler = MetaLabeler(
-            n_estimators=ml_config['n_estimators'],
-            max_depth=ml_config['max_depth'],
-            min_samples_split=ml_config['min_samples_split'],
-            random_state=ml_config['random_state'],
-            model_path=ml_config['model_path']
+            n_estimators=ml_config["n_estimators"],
+            max_depth=ml_config["max_depth"],
+            min_samples_split=ml_config["min_samples_split"],
+            random_state=ml_config["random_state"],
+            model_path=ml_config["model_path"],
         )
-        
+
         self.ai_logic = AITradingLogic(
             feature_engine=self.feature_engine,
             primary_strategy=self.primary_strategy,
             meta_labeler=self.meta_labeler,
-            meta_threshold=st_config['meta_model_threshold']
+            meta_threshold=st_config["meta_model_threshold"],
         )
-        
+
         self.risk_manager = KellyRiskManager(
-            kelly_fraction=r_config['kelly_fraction'],
-            max_risk_per_trade=r_config['max_risk_per_trade'],
-            estimated_win_rate=r_config['estimated_win_rate'],
-            min_kelly_exposure=r_config['min_kelly_exposure'],
-            max_kelly_exposure=r_config['max_kelly_exposure']
+            kelly_fraction=r_config["kelly_fraction"],
+            max_risk_per_trade=r_config["max_risk_per_trade"],
+            estimated_win_rate=r_config["estimated_win_rate"],
+            min_kelly_exposure=r_config["min_kelly_exposure"],
+            max_kelly_exposure=r_config["max_kelly_exposure"],
+            max_drawdown_pct=r_config.get("max_drawdown_pct", 20.0),
+            max_margin_usage_pct=r_config.get("max_margin_usage_pct", 0.50),
         )
-        
-        trading_config = self.config['trading']
+
+        trading_config = self.config["trading"]
+        sys_config = self.config.get("system", {})
         self.order_manager = OrderManager(
             mt5_client=self.mt5_client,
-            magic_number=trading_config['magic_number'],
-            deviation=trading_config['deviation'],
-            max_retries=3
+            magic_number=trading_config["magic_number"],
+            deviation=trading_config["deviation"],
+            max_retries=sys_config.get("retry_attempts", 3),
         )
-        
+
+        tg_config = self.config.get("telegram", {"enabled": False})
+        self.telegram = TelegramBot(
+            token=tg_config.get("token", ""),
+            chat_id=tg_config.get("chat_id", ""),
+            enabled=tg_config.get("enabled", False),
+            order_manager=self.order_manager,
+        )
+
         account_info = await self.mt5_client.get_account_info()
         if account_info:
-            logger.info(f"Conectado à conta. Saldo: {account_info['balance']}")
-            await self.telegram.send_startup_message(balance=account_info['balance'])
-            
+            logger.info(f"Conectado à conta. Saldo: {account_info['balance']:.2f}")
+            if not account_info.get("trade_allowed", True):
+                logger.warning(
+                    "⚠ ATENÇÃO: Botão 'Algo Trading' está DESATIVADO no terminal MetaTrader 5!"
+                )
+            await self.telegram.send_startup_message(balance=account_info["balance"])
+
+        # Garante que modelos BUY e SELL existam antes de entrar no loop operacional
+        await self.check_and_retrain_model()
+
         logger.info("✓ Setup concluído.")
-    
-    async def check_and_retrain_model(self):
+
+    async def check_and_retrain_model(self) -> None:
+        if not self.meta_labeler:
+            return
         try:
-            interval_hours = self.config['ml'].get('retrain_interval_hours', 168)
+            interval_hours = self.config["ml"].get("retrain_interval_hours", 168)
             last_training = self.meta_labeler.last_training_date
-            
+            both_sides_ready = (
+                self.meta_labeler.has_side_model(1)
+                and self.meta_labeler.has_side_model(-1)
+            )
+
             should_retrain = False
-            if last_training is None:
+            if not both_sides_ready or last_training is None:
                 should_retrain = True
             else:
-                elapsed_time = datetime.now() - last_training
-                if elapsed_time.total_seconds() > (interval_hours * 3600):
+                elapsed_seconds = (datetime.now() - last_training).total_seconds()
+                if elapsed_seconds > (interval_hours * 3600):
                     should_retrain = True
-            
+
             if should_retrain:
-                logger.info("Iniciando Retreinamento Automático...")
+                logger.info("Iniciando treinamento/atualização automática dos modelos BUY e SELL...")
                 if self.telegram:
-                    await self.telegram.send_message("⚙️ <b>Manutenção:</b> Treinando IA...")
-                
-                train_symbol = self.symbols[0] if self.symbols else "EURUSD"
-                
-                result = await train_meta_model(symbol=train_symbol, side=3, silent=True)
-                
-                if result['success']:
+                    await self.telegram.send_message(
+                        "⚙️ <b>Manutenção:</b> Atualizando modelos de IA (COMPRA e VENDA)..."
+                    )
+
+                result = await train_meta_model(
+                    symbol="ALL",
+                    side=3,
+                    silent=True,
+                    config_path=self.config_path,
+                    mt5_client=self.mt5_client,
+                )
+
+                if result.get("success"):
                     self.meta_labeler.reload()
                     if self.telegram:
-                        await self.telegram.send_message(f"✅ <b>IA Atualizada!</b>\nAcurácia: {result['acc']:.1%}")
+                        await self.telegram.send_message(
+                            f"✅ <b>IA Atualizada!</b>\n"
+                            f"Acurácia Out-of-Sample: {result['acc']:.1%}"
+                        )
         except Exception as e:
-            logger.error(f"Erro retreinamento: {e}")
+            logger.error(f"Erro no retreinamento automático: {e}", exc_info=True)
 
     @measure_time
     async def process_symbol(self, symbol: str) -> None:
+        if not (
+            self.mt5_client
+            and self.ai_logic
+            and self.risk_manager
+            and self.order_manager
+        ):
+            return
+
         try:
-            # Yield to event loop at start
-            await asyncio.sleep(0.001)
-            
-            existing_positions = await self.mt5_client.get_positions(symbol)
-            if existing_positions:
+            timeframe = self.config["trading"]["timeframe"]
+            lookback = int(self.config["strategy"]["lookback_bars"])
+            min_points = int(self.config["strategy"]["min_data_points"])
+
+            # Solicita lookback + 1 barras e descarta a última (vela atual ainda aberta)
+            raw_df = await self.mt5_client.get_rates(symbol, timeframe, lookback + 1)
+            if raw_df is None or len(raw_df) < min_points + 1:
                 return
-            
-            timeframe = self.config['trading']['timeframe']
-            lookback = self.config['strategy']['lookback_bars']
-            
-            df = await self.mt5_client.get_rates(symbol, timeframe, lookback)
-            if df is None or len(df) < self.config['strategy']['min_data_points']:
+
+            df_closed = raw_df.iloc[:-1].copy()
+            last_timestamp = df_closed.index[-1]
+            cusum = self.cusum_filters[symbol]
+
+            # Se a vela fechada já foi processada, encerra imediatamente (custo zero)
+            if (
+                cusum.is_warmed_up
+                and cusum.last_timestamp is not None
+                and last_timestamp <= cusum.last_timestamp
+            ):
                 return
-            
-            df['log_return'] = df['close'].pct_change().fillna(0)
-            last_return = df['log_return'].iloc[-1]
-            last_timestamp = df.index[-1]
-            
-            event_detected, direction = self.cusum_filters[symbol].update(last_return, last_timestamp)
+
+            log_returns = np.log(
+                df_closed["close"] / df_closed["close"].shift(1).replace(0.0, np.nan)
+            ).fillna(0.0)
+
+            # Na primeira leitura após boot, aquece sp/sn sem disparar sinais passados
+            if not cusum.is_warmed_up:
+                cusum.warmup(log_returns)
+                return
+
+            last_return = float(log_returns.iloc[-1])
+            event_detected, direction = cusum.update(last_return, last_timestamp)
             if not event_detected:
                 return
-            
-            logger.info(f"{symbol}: ⚡ EVENTO CUSUM ({direction})")
-            
-            # --- CORREÇÃO DE STARVATION (THREAD SEPARADA) ---
-            # A IA bloqueava o bot. Agora ela roda em background,
-            # deixando o Telegram 100% responsivo para o comando /fechar
-            loop = asyncio.get_running_loop()
-            signal_data = await loop.run_in_executor(None, self.ai_logic.analyze, df)
-            
-            if signal_data['action'] == 'HOLD' or not signal_data.get('meta_approved', False):
+
+            logger.info(f"{symbol}: ⚡ EVENTO CUSUM em vela fechada [{last_timestamp}] ({direction})")
+
+            # Mantém o CUSUM sincronizado acima, mas evita empilhar ordens no mesmo par
+            existing_positions = await self.mt5_client.get_positions(symbol)
+            if existing_positions:
+                logger.debug(f"{symbol}: posição já aberta, ignorando novo sinal.")
                 return
-            
-            logger.info(f"{symbol}: ✓ SINAL APROVADO! Prob: {signal_data['meta_probability']:.2%}")
-            
+
+            signal_data = await asyncio.to_thread(self.ai_logic.analyze, df_closed)
+            if signal_data["action"] == "HOLD" or not signal_data.get("meta_approved", False):
+                return
+
+            logger.info(
+                f"{symbol}: ✓ SINAL {signal_data['action']} APROVADO! "
+                f"Prob IA: {signal_data['meta_probability']:.2%}"
+            )
+
             account_info = await self.mt5_client.get_account_info()
             symbol_info = await self.mt5_client.get_symbol_info(symbol)
-            if not account_info or not symbol_info: return
-            
+            if not account_info or not symbol_info:
+                return
+
+            exec_quote = (
+                symbol_info["ask"] if signal_data["action"] == "BUY" else symbol_info["bid"]
+            )
+            margin_per_lot = await self.mt5_client.calc_order_margin(
+                signal_data["action"], symbol, 1.0, exec_quote
+            )
+
             payoff_ratio = self.risk_manager.calculate_payoff_ratio(
-                signal_data['entry_price'], signal_data['sl'], signal_data['tp']
+                signal_data["entry_price"], signal_data["sl"], signal_data["tp"]
             )
             position_size = self.risk_manager.calculate_position_size(
-                account_info['balance'], signal_data['entry_price'], signal_data['sl'],
-                symbol_info, signal_data['meta_probability'], payoff_ratio
+                account_balance=account_info["balance"],
+                entry_price=signal_data["entry_price"],
+                stop_loss=signal_data["sl"],
+                symbol_info=symbol_info,
+                win_rate=signal_data["meta_probability"],
+                payoff_ratio=payoff_ratio,
+                margin_free=account_info.get("margin_free"),
+                margin_per_lot=margin_per_lot,
             )
-            
-            if not position_size['valid']: return
-            
+
+            if not position_size["valid"]:
+                return
+
+            required_margin = (
+                position_size["volume"] * margin_per_lot
+                if margin_per_lot is not None
+                else None
+            )
             all_positions = await self.mt5_client.get_positions()
             risk_validation = self.risk_manager.validate_trade(
-                account_info['balance'], account_info['equity'], len(all_positions),
-                self.config['trading']['max_positions'], position_size['risk_amount']
+                account_balance=account_info["balance"],
+                account_equity=account_info["equity"],
+                existing_positions=len(all_positions),
+                max_positions=self.config["trading"]["max_positions"],
+                proposed_risk=position_size["risk_amount"],
+                margin_free=account_info.get("margin_free"),
+                required_margin=required_margin,
             )
-            
-            if not risk_validation['approved']: return
-            
-            logger.info(f"{symbol}: Executando {signal_data['action']}...")
+
+            if not risk_validation["approved"]:
+                return
+
+            logger.info(
+                f"{symbol}: Executando {signal_data['action']} ({position_size['volume']:.2f} lotes)..."
+            )
             order_result = await self.order_manager.send_market_order(
                 symbol=symbol,
-                order_type=signal_data['action'],
-                volume=position_size['volume'],
-                stop_loss=signal_data['sl'],
-                take_profit=signal_data['tp'],
-                comment=f"AI-{signal_data['meta_probability']:.0%}"
+                order_type=signal_data["action"],
+                volume=position_size["volume"],
+                stop_loss=signal_data["sl"],
+                take_profit=signal_data["tp"],
+                comment=f"AI-{signal_data['meta_probability']:.0%}",
+                reference_entry=signal_data["entry_price"],
             )
-            
-            if order_result['success']:
+
+            if order_result["success"]:
                 logger.info(f"✓ ORDEM EXECUTADA! Ticket: {order_result['ticket']}")
                 if self.telegram:
                     await self.telegram.send_trade_alert(
-                        symbol, signal_data['action'], order_result['price'], position_size['volume'],
-                        signal_data['sl'], signal_data['tp'], signal_data['meta_probability'],
-                        order_result['ticket'], account_info['balance'], account_info['equity']
+                        symbol=symbol,
+                        action=signal_data["action"],
+                        price=order_result["price"],
+                        volume=position_size["volume"],
+                        sl=order_result["sl"],
+                        tp=order_result["tp"],
+                        prob=signal_data["meta_probability"],
+                        ticket=order_result["ticket"],
+                        balance=account_info["balance"],
+                        equity=account_info["equity"],
                     )
             else:
                 logger.error(f"{symbol}: FALHA NA EXECUÇÃO: {order_result.get('error')}")
-        
+
         except Exception as e:
-            logger.error(f"Erro em {symbol}: {e}")
+            logger.error(f"Erro ao processar {symbol}: {e}", exc_info=True)
 
     async def trading_loop(self) -> None:
-        loop_interval = self.config['system']['loop_interval']
-        logger.info(f"LOOP DE TRADING INICIADO - {loop_interval}s")
-        
-        iteration_count = 0
+        loop_interval = float(self.config["system"]["loop_interval"])
+        logger.info(f"LOOP DE TRADING INICIADO - Intervalo: {loop_interval}s")
+
         while self.running:
             try:
-                iteration_count += 1
-                
-                if not await self.mt5_client.ensure_connected():
+                if not self.mt5_client or not await self.mt5_client.ensure_connected():
                     await asyncio.sleep(5.0)
                     continue
 
-                if (datetime.now() - self.last_retrain_check).total_seconds() > 60:
+                if (datetime.now() - self.last_retrain_check).total_seconds() > 300:
                     await self.check_and_retrain_model()
                     self.last_retrain_check = datetime.now()
-                
+
                 for symbol in self.symbols:
+                    if not self.running:
+                        break
                     await self.process_symbol(symbol)
-                    # YIELD CRÍTICO: Permite que o Telegram processe mensagens IMEDIATAMENTE entre cada moeda.
-                    await asyncio.sleep(0.05) 
-                
+                    await asyncio.sleep(0.02)
+
                 await asyncio.sleep(loop_interval)
-            
+
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"Erro loop: {e}")
+                logger.error(f"Erro no loop principal: {e}", exc_info=True)
                 await asyncio.sleep(5.0)
 
-    async def run(self):
-        await self.setup()
-        self.running = True
-        
-        if self.telegram and self.telegram.enabled:
-            logger.info("Iniciando serviço Telegram...")
-            self.telegram_task = asyncio.create_task(self.telegram.start(self.mt5_client))
-        
-        await self.trading_loop()
+    def request_stop(self) -> None:
+        """Sinaliza parada segura do loop principal (seguro para handlers de sinal OS)."""
+        self.running = False
 
-    async def shutdown(self):
+    async def run(self) -> None:
+        try:
+            await self.setup()
+            self.running = True
+
+            if self.telegram and self.telegram.enabled:
+                logger.info("Iniciando serviço Telegram...")
+                self.telegram_task = asyncio.create_task(
+                    self.telegram.start(self.mt5_client)
+                )
+
+            await self.trading_loop()
+        finally:
+            await self.shutdown()
+
+    async def shutdown(self) -> None:
         logger.info("Iniciando shutdown...")
         self.running = False
-        if self.telegram: self.telegram.stop()
-        if self.telegram_task: self.telegram_task.cancel()
-        if self.mt5_client: await self.mt5_client.disconnect()
-        logger.info("Shutdown concluído")
+        if self.telegram:
+            self.telegram.stop()
+        if self.telegram_task and not self.telegram_task.done():
+            self.telegram_task.cancel()
+            try:
+                await self.telegram_task
+            except asyncio.CancelledError:
+                pass
+        if self.mt5_client:
+            await self.mt5_client.disconnect()
+        logger.info("Shutdown concluído.")
 
-async def main():
+
+async def main() -> None:
     bot = TradingBot()
-    def stop_signal_handler(sig, frame):
-        asyncio.create_task(bot.shutdown())
-        
+    loop = asyncio.get_running_loop()
+
+    def stop_signal_handler(_sig: int, _frame: Any) -> None:
+        loop.call_soon_threadsafe(bot.request_stop)
+
     signal.signal(signal.SIGINT, stop_signal_handler)
     signal.signal(signal.SIGTERM, stop_signal_handler)
     await bot.run()
 
+
 if __name__ == "__main__":
-    try:#dadaada
-        if sys.platform == 'win32':
+    try:
+        if sys.platform == "win32":
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         asyncio.run(main())
     except KeyboardInterrupt:

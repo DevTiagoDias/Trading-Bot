@@ -1,327 +1,320 @@
 """
-Cliente MetaTrader 5 com padrão Singleton e reconexão automática.
+Cliente MetaTrader 5 Thread-Safe com padrão Singleton, Lock Assíncrono e Reconexão.
 
-Este módulo encapsula todas as interações com o MetaTrader 5,
-garantindo uma única conexão ativa e reconexão automática em
-caso de falhas de rede ou desconexões.
+Melhorias desta versão:
+- Serialização via asyncio.Lock + execução real em worker thread (asyncio.to_thread),
+  evitando bloqueio do event loop e condições de corrida na API IPC do MetaTrader 5.
+- Guarda de importação multiplataforma (permite suíte de testes fora do Windows).
+- Exposição de permissões de AutoTrading (trade_allowed), stops_level e cálculo real
+  de margem requerida (calc_order_margin).
 """
 
-import MetaTrader5 as mt5
 import asyncio
-from typing import Optional, Dict, Any, List
-from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 
-from core.decorators import singleton, retry_with_backoff
+try:
+    import MetaTrader5 as mt5
+except ImportError:  # Ambiente Linux/CI sem binário Windows do MetaTrader5
+    mt5 = None  # type: ignore[assignment]
+
+from core.decorators import retry_with_backoff, singleton
 from core.logger import get_logger
 
 logger = get_logger(__name__)
 
 
+class FatalMT5ConfigError(RuntimeError):
+    """Erro de configuração não recuperável por retry (ex.: credenciais ausentes ou binário indisponível)."""
+
+
 @singleton
 class MT5Client:
     """
-    Cliente Singleton para interação com MetaTrader 5.
-    
-    Gerencia conexão única, validação de estado e operações
-    de trading com tratamento robusto de erros.
-    
-    Attributes:
-        login: Número da conta MT5
-        password: Senha da conta
-        server: Servidor do broker
-        timeout: Timeout para operações (ms)
-        path: Caminho para terminal MT5 (vazio para auto-detect)
-        connected: Status da conexão
+    Cliente Singleton assíncrono e thread-safe para MetaTrader 5.
     """
-    
+
     def __init__(
         self,
         login: int,
         password: str,
         server: str,
         timeout: int = 60000,
-        path: str = ""
+        path: str = "",
     ):
-        """
-        Inicializa cliente MT5.
-        
-        Args:
-            login: Número da conta
-            password: Senha da conta
-            server: Nome do servidor
-            timeout: Timeout em milissegundos
-            path: Caminho para terminal (opcional)
-        """
-        self.login = login
-        self.password = password
-        self.server = server
-        self.timeout = timeout
-        self.path = path
+        self.login = int(login) if login else 0
+        self.password = str(password or "")
+        self.server = str(server or "")
+        self.timeout = int(timeout)
+        self.path = str(path or "")
         self.connected = False
-        
-        logger.info(f"MT5Client inicializado - Login: {login}, Server: {server}")
-    
+        self._lock = asyncio.Lock()
+
+        logger.info(f"MT5Client inicializado - Login: {self.login}, Server: {self.server}")
+
+    async def run_mt5(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """
+        Executa qualquer chamada bloqueante da API C do MT5 em thread separada
+        protegida por Lock assíncrono para garantir thread-safety no pipe IPC.
+        """
+        if mt5 is None:
+            raise FatalMT5ConfigError(
+                "Biblioteca MetaTrader5 não está instalada neste sistema operacional."
+            )
+        async with self._lock:
+            return await asyncio.to_thread(func, *args, **kwargs)
+
     @retry_with_backoff(
         max_attempts=5,
         base_delay=2.0,
         max_delay=60.0,
         exponential=True,
-        exceptions=(Exception,)
+        exceptions=(ConnectionError,),
     )
     async def connect(self) -> bool:
         """
-        Estabelece conexão com MetaTrader 5.
-        
-        Implementa retry automático com backoff exponencial
-        para lidar com falhas temporárias de conexão.
-        
-        Returns:
-            True se conectado com sucesso, False caso contrário
-            
-        Raises:
-            Exception: Após esgotadas todas as tentativas de conexão
+        Estabelece conexão com o terminal MetaTrader 5.
+        Erros fatais de credenciais/ambiente falham imediatamente sem retries inúteis.
         """
-        if self.connected and mt5.terminal_info() is not None:
-            logger.debug("Já conectado ao MT5")
-            return True
-        
-        # Inicializa terminal MT5
+        if mt5 is None:
+            raise FatalMT5ConfigError(
+                "Pacote MetaTrader5 indisponível (suportado nativamente apenas no Windows)."
+            )
+
+        if self.login <= 0 or not self.password or not self.server:
+            raise FatalMT5ConfigError(
+                "Credenciais MT5 não configuradas. Defina MT5_LOGIN, MT5_PASSWORD e MT5_SERVER no arquivo .env."
+            )
+
+        if self.connected:
+            term = await self.run_mt5(mt5.terminal_info)
+            if term is not None:
+                return True
+
+        init_kwargs: Dict[str, Any] = {
+            "login": self.login,
+            "password": self.password,
+            "server": self.server,
+            "timeout": self.timeout,
+        }
         if self.path:
-            initialized = mt5.initialize(
-                path=self.path,
-                login=self.login,
-                password=self.password,
-                server=self.server,
-                timeout=self.timeout
-            )
-        else:
-            initialized = mt5.initialize(
-                login=self.login,
-                password=self.password,
-                server=self.server,
-                timeout=self.timeout
-            )
-        
+            init_kwargs["path"] = self.path
+
+        initialized = await self.run_mt5(mt5.initialize, **init_kwargs)
         if not initialized:
-            error_code = mt5.last_error()
+            error_code = await self.run_mt5(mt5.last_error)
             error_msg = f"Falha ao inicializar MT5: {error_code}"
             logger.error(error_msg)
+            # Código -6 no MT5 indica falha definitiva de autorização (login/senha inválidos)
+            if isinstance(error_code, tuple) and len(error_code) > 0 and error_code[0] == -6:
+                raise FatalMT5ConfigError(f"Autorização recusada pelo MT5: {error_code}")
             raise ConnectionError(error_msg)
-        
-        # Valida conexão
-        terminal_info = mt5.terminal_info()
-        account_info = mt5.account_info()
-        
+
+        terminal_info = await self.run_mt5(mt5.terminal_info)
+        account_info = await self.run_mt5(mt5.account_info)
+
         if terminal_info is None or account_info is None:
-            error_code = mt5.last_error()
+            error_code = await self.run_mt5(mt5.last_error)
             error_msg = f"Falha ao obter informações do terminal: {error_code}"
             logger.error(error_msg)
-            mt5.shutdown()
+            await self.run_mt5(mt5.shutdown)
             raise ConnectionError(error_msg)
-        
+
         self.connected = True
-        
+
         logger.info("=" * 80)
         logger.info("✓ Conexão MT5 Estabelecida com Sucesso")
-        logger.info(f"Conta: {account_info.login}")
-        logger.info(f"Servidor: {account_info.server}")
+        logger.info(f"Conta: {account_info.login} | Servidor: {account_info.server}")
         logger.info(f"Broker: {account_info.company}")
         logger.info(f"Saldo: {account_info.balance:.2f} {account_info.currency}")
         logger.info(f"Equity: {account_info.equity:.2f} {account_info.currency}")
-        logger.info(f"Terminal: {terminal_info.build} ({terminal_info.name})")
+        logger.info(
+            f"AutoTrading Terminal: {'ATIVO' if getattr(terminal_info, 'trade_allowed', True) else 'DESATIVADO'}"
+        )
         logger.info("=" * 80)
-        
+
         return True
-    
+
     async def disconnect(self) -> None:
-        """
-        Desconecta do MetaTrader 5 de forma segura.
-        """
-        if self.connected:
-            mt5.shutdown()
+        if self.connected and mt5 is not None:
+            await self.run_mt5(mt5.shutdown)
             self.connected = False
             logger.info("Desconectado do MT5")
-    
+
     async def ensure_connected(self) -> bool:
-        """
-        Garante que a conexão está ativa, reconectando se necessário.
-        
-        Returns:
-            True se conectado, False caso contrário
-        """
-        if not self.connected or mt5.terminal_info() is None:
-            logger.warning("Conexão perdida. Tentando reconectar...")
+        if mt5 is None:
+            return False
+        if not self.connected:
+            logger.warning("Cliente MT5 desconectado. Tentando reconectar...")
+            return await self.connect()
+        term = await self.run_mt5(mt5.terminal_info)
+        if term is None:
+            self.connected = False
+            logger.warning("Conexão com terminal MT5 perdida. Tentando reconectar...")
             return await self.connect()
         return True
-    
+
     async def get_account_info(self) -> Optional[Dict[str, Any]]:
-        """
-        Obtém informações da conta de trading.
-        
-        Returns:
-            Dicionário com informações da conta ou None em caso de erro
-        """
-        await self.ensure_connected()
-        
-        account_info = mt5.account_info()
+        if not await self.ensure_connected():
+            return None
+
+        account_info = await self.run_mt5(mt5.account_info)
+        terminal_info = await self.run_mt5(mt5.terminal_info)
         if account_info is None:
-            logger.error(f"Erro ao obter informações da conta: {mt5.last_error()}")
+            err = await self.run_mt5(mt5.last_error)
+            logger.error(f"Erro ao obter informações da conta: {err}")
             return None
-        
+
+        acct_trade_ok = bool(getattr(account_info, "trade_allowed", True))
+        term_trade_ok = (
+            bool(getattr(terminal_info, "trade_allowed", True))
+            if terminal_info is not None
+            else True
+        )
+
         return {
-            'login': account_info.login,
-            'server': account_info.server,
-            'balance': account_info.balance,
-            'equity': account_info.equity,
-            'margin': account_info.margin,
-            'margin_free': account_info.margin_free,
-            'margin_level': account_info.margin_level,
-            'profit': account_info.profit,
-            'currency': account_info.currency,
-            'leverage': account_info.leverage
+            "login": account_info.login,
+            "server": account_info.server,
+            "balance": float(account_info.balance),
+            "equity": float(account_info.equity),
+            "margin": float(account_info.margin),
+            "margin_free": float(account_info.margin_free),
+            "margin_level": float(getattr(account_info, "margin_level", 0.0)),
+            "profit": float(account_info.profit),
+            "currency": account_info.currency,
+            "leverage": int(account_info.leverage),
+            "trade_allowed": acct_trade_ok and term_trade_ok,
+            "account_trade_allowed": acct_trade_ok,
+            "terminal_trade_allowed": term_trade_ok,
         }
-    
+
     async def get_symbol_info(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """
-        Obtém informações detalhadas de um símbolo.
-        
-        Args:
-            symbol: Nome do símbolo (ex: "EURUSD")
-            
-        Returns:
-            Dicionário com informações do símbolo ou None
-        """
-        await self.ensure_connected()
-        
-        # Seleciona símbolo no Market Watch
-        if not mt5.symbol_select(symbol, True):
-            logger.error(f"Falha ao selecionar símbolo {symbol}: {mt5.last_error()}")
+        if not await self.ensure_connected():
             return None
-        
-        symbol_info = mt5.symbol_info(symbol)
+
+        selected = await self.run_mt5(mt5.symbol_select, symbol, True)
+        if not selected:
+            err = await self.run_mt5(mt5.last_error)
+            logger.error(f"Falha ao selecionar símbolo {symbol}: {err}")
+            return None
+
+        symbol_info = await self.run_mt5(mt5.symbol_info, symbol)
         if symbol_info is None:
-            logger.error(f"Erro ao obter informações de {symbol}: {mt5.last_error()}")
+            err = await self.run_mt5(mt5.last_error)
+            logger.error(f"Erro ao obter informações de {symbol}: {err}")
             return None
-        
+
         return {
-            'symbol': symbol_info.name,
-            'bid': symbol_info.bid,
-            'ask': symbol_info.ask,
-            'spread': symbol_info.spread,
-            'digits': symbol_info.digits,
-            'point': symbol_info.point,
-            'trade_tick_value': symbol_info.trade_tick_value,
-            'trade_tick_size': symbol_info.trade_tick_size,
-            'volume_min': symbol_info.volume_min,
-            'volume_max': symbol_info.volume_max,
-            'volume_step': symbol_info.volume_step,
-            'filling_mode': symbol_info.filling_mode,
-            'trade_contract_size': symbol_info.trade_contract_size
+            "symbol": symbol_info.name,
+            "bid": float(symbol_info.bid),
+            "ask": float(symbol_info.ask),
+            "spread": int(symbol_info.spread),
+            "digits": int(symbol_info.digits),
+            "point": float(symbol_info.point),
+            "trade_tick_value": float(symbol_info.trade_tick_value),
+            "trade_tick_size": float(symbol_info.trade_tick_size),
+            "volume_min": float(symbol_info.volume_min),
+            "volume_max": float(symbol_info.volume_max),
+            "volume_step": float(symbol_info.volume_step),
+            "filling_mode": int(symbol_info.filling_mode),
+            "trade_contract_size": float(symbol_info.trade_contract_size),
+            "trade_stops_level": int(getattr(symbol_info, "trade_stops_level", 0)),
         }
-    
+
+    async def calc_order_margin(
+        self,
+        order_type: str,
+        symbol: str,
+        volume: float,
+        price: float,
+    ) -> Optional[float]:
+        """Calcula margem exata exigida pela corretora na moeda da conta."""
+        if not await self.ensure_connected():
+            return None
+
+        mt5_action = mt5.ORDER_TYPE_BUY if order_type == "BUY" else mt5.ORDER_TYPE_SELL
+        margin = await self.run_mt5(
+            mt5.order_calc_margin, mt5_action, symbol, float(volume), float(price)
+        )
+        if margin is None:
+            return None
+        return float(margin)
+
     async def get_rates(
         self,
         symbol: str,
         timeframe: str,
-        count: int = 500
+        count: int = 500,
     ) -> Optional[pd.DataFrame]:
-        """
-        Obtém dados históricos de preços.
-        
-        Args:
-            symbol: Nome do símbolo
-            timeframe: Timeframe (ex: "H1", "M15", "D1")
-            count: Número de barras a obter
-            
-        Returns:
-            DataFrame com OHLCV ou None em caso de erro
-        """
-        await self.ensure_connected()
-        
-        # Mapeia string de timeframe para constante MT5
+        if not await self.ensure_connected():
+            return None
+
         timeframe_map = {
-            'M1': mt5.TIMEFRAME_M1,
-            'M5': mt5.TIMEFRAME_M5,
-            'M15': mt5.TIMEFRAME_M15,
-            'M30': mt5.TIMEFRAME_M30,
-            'H1': mt5.TIMEFRAME_H1,
-            'H4': mt5.TIMEFRAME_H4,
-            'D1': mt5.TIMEFRAME_D1,
-            'W1': mt5.TIMEFRAME_W1,
-            'MN1': mt5.TIMEFRAME_MN1
+            "M1": mt5.TIMEFRAME_M1,
+            "M5": mt5.TIMEFRAME_M5,
+            "M15": mt5.TIMEFRAME_M15,
+            "M30": mt5.TIMEFRAME_M30,
+            "H1": mt5.TIMEFRAME_H1,
+            "H4": mt5.TIMEFRAME_H4,
+            "D1": mt5.TIMEFRAME_D1,
+            "W1": mt5.TIMEFRAME_W1,
+            "MN1": mt5.TIMEFRAME_MN1,
         }
-        
-        tf = timeframe_map.get(timeframe)
+
+        tf = timeframe_map.get(timeframe.upper())
         if tf is None:
             logger.error(f"Timeframe inválido: {timeframe}")
             return None
-        
-        # Obtém dados
-        rates = mt5.copy_rates_from_pos(symbol, tf, 0, count)
-        
+
+        rates = await self.run_mt5(mt5.copy_rates_from_pos, symbol, tf, 0, int(count))
         if rates is None or len(rates) == 0:
-            logger.error(f"Erro ao obter dados de {symbol}: {mt5.last_error()}")
+            err = await self.run_mt5(mt5.last_error)
+            logger.error(f"Erro ao obter dados de {symbol}: {err}")
             return None
-        
-        # Converte para DataFrame
+
         df = pd.DataFrame(rates)
-        df['time'] = pd.to_datetime(df['time'], unit='s')
-        df.set_index('time', inplace=True)
-        
-        logger.debug(f"Obtidos {len(df)} barras de {symbol} {timeframe}")
-        
+        df["time"] = pd.to_datetime(df["time"], unit="s")
+        df.set_index("time", inplace=True)
         return df
-    
+
     async def get_positions(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
-        """
-        Obtém posições abertas.
-        
-        Args:
-            symbol: Filtrar por símbolo específico (opcional)
-            
-        Returns:
-            Lista de dicionários com informações das posições
-        """
-        await self.ensure_connected()
-        
-        if symbol:
-            positions = mt5.positions_get(symbol=symbol)
-        else:
-            positions = mt5.positions_get()
-        
-        if positions is None:
-            logger.debug("Nenhuma posição aberta")
+        if not await self.ensure_connected():
             return []
-        
-        position_list = []
+
+        if symbol:
+            positions = await self.run_mt5(mt5.positions_get, symbol=symbol)
+        else:
+            positions = await self.run_mt5(mt5.positions_get)
+
+        if positions is None:
+            return []
+
+        position_list: List[Dict[str, Any]] = []
         for pos in positions:
-            position_list.append({
-                'ticket': pos.ticket,
-                'symbol': pos.symbol,
-                'type': 'BUY' if pos.type == 0 else 'SELL',
-                'volume': pos.volume,
-                'price_open': pos.price_open,
-                'price_current': pos.price_current,
-                'sl': pos.sl,
-                'tp': pos.tp,
-                'profit': pos.profit,
-                'magic': pos.magic,
-                'comment': pos.comment
-            })
-        
+            position_list.append(
+                {
+                    "ticket": int(pos.ticket),
+                    "symbol": str(pos.symbol),
+                    "type": "BUY" if int(pos.type) == 0 else "SELL",
+                    "type_code": int(pos.type),
+                    "volume": float(pos.volume),
+                    "price_open": float(pos.price_open),
+                    "price_current": float(pos.price_current),
+                    "sl": float(pos.sl),
+                    "tp": float(pos.tp),
+                    "profit": float(pos.profit),
+                    "magic": int(pos.magic),
+                    "comment": str(pos.comment),
+                }
+            )
         return position_list
-    
+
     async def check_connection(self) -> bool:
-        """
-        Verifica status da conexão.
-        
-        Returns:
-            True se conectado e operacional
-        """
+        if mt5 is None or not self.connected:
+            return False
         try:
-            terminal_info = mt5.terminal_info()
-            return terminal_info is not None and self.connected
+            terminal_info = await self.run_mt5(mt5.terminal_info)
+            return terminal_info is not None
         except Exception as e:
             logger.error(f"Erro ao verificar conexão: {e}")
             return False

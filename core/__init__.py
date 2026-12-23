@@ -8,12 +8,17 @@ Este módulo contém:
 - Cliente Telegram (Novo)
 """
 
+from core.config import load_settings, resolve_config_path
 from core.decorators import singleton, retry_with_backoff, measure_time
 from core.logger import get_logger, configure_logging_from_config, LoggerManager
 from core.mt5_client import MT5Client
 from core.telegram import TelegramBot
 
 __all__ = [
+    # Config
+    'load_settings',
+    'resolve_config_path',
+
     # Decorators
     'singleton',
     'retry_with_backoff',
@@ -31,4 +36,4 @@ __all__ = [
     'TelegramBot'
 ]
 
-__version__ = '1.1.0'
+__version__ = '2.0.0'

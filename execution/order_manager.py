@@ -1,429 +1,401 @@
 """
-Gestor de Execução de Ordens ECN com tratamento robusto de erros.
+Gestor de Execução de Ordens ECN/STP Assíncrono e Thread-Safe.
 
-Implementa:
-- Mapeamento automático de filling_mode
-- Tratamento de requotes (Erro 10004)
-- Tratamento de rejeições (Erro 10013)
-- Validação de ordens antes de envio
+Melhorias desta versão:
+- Todas as chamadas order_send/positions_get passam por mt5_client.run_mt5 (Lock + thread),
+  eliminando travamento do event loop e corrida com o Telegram.
+- Normalização automática de preços SL/TP para os `digits` do símbolo, recalculados a partir
+  do preço real de execução (Ask para BUY, Bid para SELL) e respeitando `trade_stops_level`.
+- Verifica `trade_allowed` antes de enviar ordens e interrompe imediatamente sem retries
+  inúteis em erros permanentes (10019 No money, 10027 AutoTrading disabled, 10018 Market closed).
+- Fechamento resiliente com fallback automático entre todos os filling modes suportados.
 """
 
-import MetaTrader5 as mt5
 import asyncio
-from typing import Dict, Any, Optional, Literal
 from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
+
+try:
+    import MetaTrader5 as mt5
+except ImportError:
+    mt5 = None  # type: ignore[assignment]
 
 from core.logger import get_logger
 from core.mt5_client import MT5Client
 
 logger = get_logger(__name__)
 
+# Constantes padrão MT5 (permitem execução de testes mesmo sem o módulo binário C)
+ORDER_TYPE_BUY = getattr(mt5, "ORDER_TYPE_BUY", 0)
+ORDER_TYPE_SELL = getattr(mt5, "ORDER_TYPE_SELL", 1)
+POSITION_TYPE_BUY = getattr(mt5, "POSITION_TYPE_BUY", 0)
+TRADE_ACTION_DEAL = getattr(mt5, "TRADE_ACTION_DEAL", 1)
+TRADE_ACTION_SLTP = getattr(mt5, "TRADE_ACTION_SLTP", 6)
+ORDER_TIME_GTC = getattr(mt5, "ORDER_TIME_GTC", 0)
+ORDER_FILLING_FOK = getattr(mt5, "ORDER_FILLING_FOK", 0)
+ORDER_FILLING_IOC = getattr(mt5, "ORDER_FILLING_IOC", 1)
+ORDER_FILLING_RETURN = getattr(mt5, "ORDER_FILLING_RETURN", 2)
+TRADE_RETCODE_DONE = getattr(mt5, "TRADE_RETCODE_DONE", 10009)
+
+# Códigos de erro permanentes que NÃO devem sofrer retry
+NON_RETRIABLE_RETCODES = {
+    10006,  # TRADE_RETCODE_REJECT
+    10014,  # TRADE_RETCODE_INVALID_VOLUME
+    10015,  # TRADE_RETCODE_INVALID_PRICE
+    10016,  # TRADE_RETCODE_INVALID_STOPS
+    10017,  # TRADE_RETCODE_TRADE_DISABLED
+    10018,  # TRADE_RETCODE_MARKET_CLOSED
+    10019,  # TRADE_RETCODE_NO_MONEY
+    10026,  # TRADE_RETCODE_SERVER_DISABLES_AT
+    10027,  # TRADE_RETCODE_CLIENT_DISABLES_AT (AutoTrading desativado no terminal)
+}
+
 
 class OrderManager:
     """
     Gestor de ordens para trading no MetaTrader 5.
-    
-    Gerencia envio de ordens de mercado com tratamento inteligente
-    de erros específicos de brokers ECN/STP.
     """
-    
+
     def __init__(
         self,
         mt5_client: MT5Client,
         magic_number: int = 987654321,
         deviation: int = 20,
-        max_retries: int = 3
+        max_retries: int = 3,
     ):
-        """
-        Inicializa gestor de ordens.
-        
-        Args:
-            mt5_client: Cliente MT5 conectado
-            magic_number: Número mágico para identificar ordens do robô
-            deviation: Desvio de preço permitido (pontos)
-            max_retries: Máximo de tentativas em caso de requote
-        """
         self.mt5_client = mt5_client
-        self.magic_number = magic_number
-        self.deviation = deviation
-        self.max_retries = max_retries
-        
+        self.magic_number = int(magic_number)
+        self.deviation = int(deviation)
+        self.max_retries = int(max_retries)
+
         logger.info(
-            f"OrderManager inicializado - "
-            f"Magic: {magic_number}, Deviation: {deviation}"
+            f"OrderManager inicializado - Magic: {self.magic_number}, Deviation: {self.deviation}"
         )
-    
+
+    @staticmethod
+    def _normalize_stops(
+        order_type: Literal["BUY", "SELL"],
+        execution_price: float,
+        reference_entry: float,
+        raw_sl: float,
+        raw_tp: float,
+        symbol_info: Dict[str, Any],
+    ) -> tuple[float, float, float]:
+        """
+        Ajusta SL e TP mantendo as distâncias originais em relação ao preço real
+        de execução (Ask/Bid), garante distância mínima exigida pela corretora
+        (`trade_stops_level`) e arredonda todos os preços para `digits`.
+        """
+        digits = int(symbol_info.get("digits", 5))
+        point = float(symbol_info.get("point", 10 ** (-digits)))
+        stops_level = int(symbol_info.get("trade_stops_level", 0))
+        min_dist = max((stops_level + 1) * point, 2.0 * point)
+
+        base_ref = reference_entry if reference_entry > 0.0 else execution_price
+        sl_dist = max(abs(base_ref - raw_sl), min_dist) if raw_sl > 0.0 else 0.0
+        tp_dist = max(abs(raw_tp - base_ref), min_dist) if raw_tp > 0.0 else 0.0
+
+        price = round(float(execution_price), digits)
+        if order_type == "BUY":
+            sl = round(price - sl_dist, digits) if sl_dist > 0.0 else 0.0
+            tp = round(price + tp_dist, digits) if tp_dist > 0.0 else 0.0
+        else:
+            sl = round(price + sl_dist, digits) if sl_dist > 0.0 else 0.0
+            tp = round(price - tp_dist, digits) if tp_dist > 0.0 else 0.0
+
+        return price, sl, tp
+
     async def send_market_order(
         self,
         symbol: str,
-        order_type: Literal['BUY', 'SELL'],
+        order_type: Literal["BUY", "SELL"],
         volume: float,
         stop_loss: float,
         take_profit: float,
-        comment: str = "AI Robot"
+        comment: str = "AI Robot",
+        reference_entry: float = 0.0,
     ) -> Dict[str, Any]:
         """
-        Envia ordem de mercado com tratamento completo de erros.
-        
-        Args:
-            symbol: Nome do símbolo
-            order_type: 'BUY' ou 'SELL'
-            volume: Volume em lotes
-            stop_loss: Preço de stop loss
-            take_profit: Preço de take profit
-            comment: Comentário da ordem
-            
-        Returns:
-            Dicionário com resultado da execução
+        Envia ordem a mercado com normalização de dígitos, validação de AutoTrading
+        e tratamento seletivo de erros recuperáveis vs permanentes.
         """
-        logger.info(
-            f"Preparando ordem {order_type} - "
-            f"{symbol} {volume:.2f} lots, SL: {stop_loss}, TP: {take_profit}"
-        )
-        
-        # Garante conexão
         if not await self.mt5_client.ensure_connected():
             return self._order_failed("Sem conexão com MT5")
-        
-        # Obtém informações do símbolo
+
+        account_info = await self.mt5_client.get_account_info()
+        if account_info and not account_info.get("trade_allowed", True):
+            msg = (
+                "AutoTrading desativado no terminal MT5 ou na conta (Erro 10027). "
+                "Ative o botão 'Algo Trading' no MetaTrader 5."
+            )
+            logger.error(msg)
+            return self._order_failed(msg, retcode=10027)
+
         symbol_info = await self.mt5_client.get_symbol_info(symbol)
-        
         if symbol_info is None:
             return self._order_failed(f"Símbolo {symbol} inválido")
-        
-        # Determina tipo de ordem MT5
-        if order_type == 'BUY':
-            mt5_order_type = mt5.ORDER_TYPE_BUY
-            price = symbol_info['ask']
-        else:
-            mt5_order_type = mt5.ORDER_TYPE_SELL
-            price = symbol_info['bid']
-        
-        # Determina filling mode automaticamente
-        filling_mode = self._get_filling_mode(symbol_info['filling_mode'])
-        
-        logger.info(f"Filling mode detectado: {filling_mode}")
-        
-        # Tenta enviar ordem com retry em caso de requote
+
+        mt5_order_type = ORDER_TYPE_BUY if order_type == "BUY" else ORDER_TYPE_SELL
+        filling_modes = self._get_ordered_filling_modes(symbol_info["filling_mode"])
+        filling_idx = 0
+
         for attempt in range(1, self.max_retries + 1):
-            # Atualiza preço a cada tentativa
-            symbol_info = await self.mt5_client.get_symbol_info(symbol)
-            if symbol_info is None:
-                return self._order_failed("Erro ao atualizar cotação")
-            
-            price = symbol_info['ask'] if order_type == 'BUY' else symbol_info['bid']
-            
-            # Monta request
+            if attempt > 1:
+                symbol_info = await self.mt5_client.get_symbol_info(symbol)
+                if symbol_info is None:
+                    return self._order_failed("Erro ao atualizar cotação")
+
+            raw_quote = symbol_info["ask"] if order_type == "BUY" else symbol_info["bid"]
+            price, norm_sl, norm_tp = self._normalize_stops(
+                order_type=order_type,
+                execution_price=raw_quote,
+                reference_entry=reference_entry,
+                raw_sl=stop_loss,
+                raw_tp=take_profit,
+                symbol_info=symbol_info,
+            )
+
+            filling_mode = filling_modes[min(filling_idx, len(filling_modes) - 1)]
             request = {
-                "action": mt5.TRADE_ACTION_DEAL,
+                "action": TRADE_ACTION_DEAL,
                 "symbol": symbol,
-                "volume": volume,
+                "volume": float(volume),
                 "type": mt5_order_type,
                 "price": price,
-                "sl": stop_loss,
-                "tp": take_profit,
+                "sl": norm_sl,
+                "tp": norm_tp,
                 "deviation": self.deviation,
                 "magic": self.magic_number,
-                "comment": comment,
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": filling_mode
+                "comment": comment[:31],  # Limite de 31 chars do MT5
+                "type_time": ORDER_TIME_GTC,
+                "type_filling": filling_mode,
             }
-            
+
             logger.info(
-                f"Tentativa {attempt}/{self.max_retries} - "
-                f"Enviando ordem ao broker..."
+                f"Tentativa {attempt}/{self.max_retries} | {order_type} {symbol} "
+                f"{volume:.2f} lots @ {price} | SL: {norm_sl} | TP: {norm_tp} | "
+                f"Filling: {filling_mode}"
             )
-            
-            # Envia ordem
-            result = mt5.order_send(request)
-            
+
+            result = await self.mt5_client.run_mt5(mt5.order_send, request)
+
             if result is None:
-                error = mt5.last_error()
-                logger.error(f"Erro ao enviar ordem: {error}")
-                
+                error = await self.mt5_client.run_mt5(mt5.last_error)
+                logger.error(f"Erro IPC ao enviar ordem: {error}")
                 if attempt < self.max_retries:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.4)
                     continue
-                else:
-                    return self._order_failed(f"MT5 Error: {error}")
-            
-            # Processa resultado
-            if result.retcode == mt5.TRADE_RETCODE_DONE:
+                return self._order_failed(f"MT5 Error: {error}")
+
+            if result.retcode == TRADE_RETCODE_DONE:
                 logger.info(
-                    f"✓ ORDEM EXECUTADA - "
-                    f"Ticket: {result.order}, "
-                    f"Volume: {result.volume}, "
-                    f"Preço: {result.price}"
+                    f"✓ ORDEM EXECUTADA | Ticket: {result.order} | "
+                    f"Volume: {result.volume} | Preço: {result.price}"
                 )
-                
                 return {
-                    'success': True,
-                    'ticket': result.order,
-                    'volume': result.volume,
-                    'price': result.price,
-                    'sl': stop_loss,
-                    'tp': take_profit,
-                    'symbol': symbol,
-                    'type': order_type,
-                    'comment': result.comment,
-                    'retcode': result.retcode
+                    "success": True,
+                    "ticket": result.order,
+                    "volume": result.volume,
+                    "price": result.price,
+                    "sl": norm_sl,
+                    "tp": norm_tp,
+                    "symbol": symbol,
+                    "type": order_type,
+                    "comment": result.comment,
+                    "retcode": result.retcode,
                 }
-            
-            # Trata erros específicos
-            elif result.retcode == 10004:  # TRADE_RETCODE_REQUOTE
-                logger.warning(
-                    f"⚠ REQUOTE (10004) - Preço mudou. "
-                    f"Novo preço: {result.ask if order_type == 'BUY' else result.bid}"
-                )
-                
+
+            if result.retcode == 10004:  # REQUOTE
+                logger.warning(f"⚠ REQUOTE (10004) em {symbol}. Atualizando preço...")
                 if attempt < self.max_retries:
-                    await asyncio.sleep(0.2)  # Pequeno delay antes de retry
+                    await asyncio.sleep(0.2)
                     continue
-                else:
-                    return self._order_failed(
-                        f"Requote persistente após {self.max_retries} tentativas"
-                    )
-            
-            elif result.retcode == 10013:  # TRADE_RETCODE_INVALID_REQUEST
-                logger.error(
-                    f"✗ ORDEM INVÁLIDA (10013) - "
-                    f"Possível problema com filling_mode ou parâmetros"
+                return self._order_failed(
+                    f"Requote persistente após {self.max_retries} tentativas",
+                    retcode=10004,
                 )
-                
-                # Tenta com filling mode alternativo se primeira tentativa
-                if attempt == 1:
-                    logger.info("Tentando filling mode alternativo...")
-                    filling_mode = self._get_alternative_filling_mode(filling_mode)
-                    await asyncio.sleep(0.5)
+
+            if result.retcode in (10013, 10030):  # INVALID_REQUEST ou UNSUPPORTED_FILLING
+                logger.warning(
+                    f"⚠ Filling mode {filling_mode} recusado ({result.retcode}). "
+                    f"Alternando modo de preenchimento..."
+                )
+                if filling_idx + 1 < len(filling_modes) and attempt < self.max_retries:
+                    filling_idx += 1
+                    await asyncio.sleep(0.3)
                     continue
-                else:
-                    return self._order_failed(
-                        f"Ordem rejeitada (10013): {result.comment}"
-                    )
-            
-            elif result.retcode == 10006:  # TRADE_RETCODE_REJECT
-                logger.error(f"✗ ORDEM REJEITADA (10006): {result.comment}")
-                return self._order_failed(f"Rejeitada pelo broker: {result.comment}")
-            
-            elif result.retcode == 10014:  # TRADE_RETCODE_INVALID_VOLUME
-                logger.error(f"✗ VOLUME INVÁLIDO (10014): {volume}")
-                return self._order_failed(f"Volume inválido: {volume}")
-            
-            elif result.retcode == 10015:  # TRADE_RETCODE_INVALID_PRICE
-                logger.error(f"✗ PREÇO INVÁLIDO (10015): {price}")
-                return self._order_failed(f"Preço inválido: {price}")
-            
-            elif result.retcode == 10016:  # TRADE_RETCODE_INVALID_STOPS
+                return self._order_failed(
+                    f"Ordem rejeitada ({result.retcode}): {result.comment}",
+                    retcode=result.retcode,
+                )
+
+            if result.retcode in NON_RETRIABLE_RETCODES:
                 logger.error(
-                    f"✗ STOPS INVÁLIDOS (10016) - "
-                    f"SL: {stop_loss}, TP: {take_profit}"
+                    f"✗ Erro permanente ({result.retcode}) em {symbol}: {result.comment}"
                 )
                 return self._order_failed(
-                    f"Stops inválidos - SL: {stop_loss}, TP: {take_profit}"
+                    f"Erro {result.retcode}: {result.comment}",
+                    retcode=result.retcode,
                 )
-            
-            else:
-                logger.error(
-                    f"✗ ERRO DESCONHECIDO ({result.retcode}): {result.comment}"
-                )
-                
-                if attempt < self.max_retries:
-                    await asyncio.sleep(1.0)
-                    continue
-                else:
-                    return self._order_failed(
-                        f"Erro {result.retcode}: {result.comment}"
-                    )
-        
-        # Se chegou aqui, esgotou todas as tentativas
+
+            logger.error(f"✗ Erro MT5 ({result.retcode}): {result.comment}")
+            if attempt < self.max_retries:
+                await asyncio.sleep(0.5)
+                continue
+            return self._order_failed(
+                f"Erro {result.retcode}: {result.comment}",
+                retcode=result.retcode,
+            )
+
         return self._order_failed("Máximo de tentativas excedido")
-    
+
     async def close_position(
         self,
         ticket: int,
-        comment: str = "Close by AI"
+        comment: str = "Close by Bot",
+        deviation_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Fecha posição aberta.
-        
-        Args:
-            ticket: Ticket da posição
-            comment: Comentário de fechamento
-            
-        Returns:
-            Dicionário com resultado
+        Fecha posição aberta pelo ticket tentando todos os modos de filling suportados.
         """
-        logger.info(f"Fechando posição {ticket}...")
-        
-        # Obtém informações da posição
-        position = mt5.positions_get(ticket=ticket)
-        
-        if position is None or len(position) == 0:
+        if not await self.mt5_client.ensure_connected():
+            return self._order_failed("Sem conexão com MT5")
+
+        positions = await self.mt5_client.run_mt5(mt5.positions_get, ticket=int(ticket))
+        if positions is None or len(positions) == 0:
             return self._order_failed(f"Posição {ticket} não encontrada")
-        
-        position = position[0]
-        
-        # Determina tipo de ordem de fechamento (oposto à posição)
-        if position.type == mt5.POSITION_TYPE_BUY:
-            order_type = mt5.ORDER_TYPE_SELL
-            price_type = 'bid'
-        else:
-            order_type = mt5.ORDER_TYPE_BUY
-            price_type = 'ask'
-        
-        # Obtém preço atual
-        symbol_info = await self.mt5_client.get_symbol_info(position.symbol)
+
+        position = positions[0]
+        symbol = str(position.symbol)
+        is_buy_pos = int(position.type) == POSITION_TYPE_BUY
+        close_order_type = ORDER_TYPE_SELL if is_buy_pos else ORDER_TYPE_BUY
+        price_side = "bid" if is_buy_pos else "ask"
+
+        symbol_info = await self.mt5_client.get_symbol_info(symbol)
         if symbol_info is None:
-            return self._order_failed("Erro ao obter cotação para fechamento")
-        
-        price = symbol_info[price_type]
-        
-        # Monta request de fechamento
-        request = {
-            "action": mt5.TRADE_ACTION_DEAL,
-            "symbol": position.symbol,
-            "volume": position.volume,
-            "type": order_type,
-            "position": ticket,
-            "price": price,
-            "deviation": self.deviation,
-            "magic": self.magic_number,
-            "comment": comment,
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": self._get_filling_mode(symbol_info['filling_mode'])
-        }
-        
-        # Envia ordem de fechamento
-        result = mt5.order_send(request)
-        
-        if result is None:
-            error = mt5.last_error()
-            return self._order_failed(f"Erro ao fechar: {error}")
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
-            logger.info(f"✓ Posição {ticket} fechada com sucesso")
-            
-            return {
-                'success': True,
-                'ticket': ticket,
-                'close_price': result.price,
-                'profit': position.profit,
-                'comment': result.comment
+            return self._order_failed(f"Erro ao obter cotação de {symbol} para fechamento")
+
+        filling_modes = self._get_ordered_filling_modes(symbol_info["filling_mode"])
+        dev = int(deviation_override if deviation_override is not None else self.deviation)
+
+        last_result = None
+        for idx, filling_mode in enumerate(filling_modes):
+            if idx > 0:
+                symbol_info = await self.mt5_client.get_symbol_info(symbol) or symbol_info
+
+            digits = int(symbol_info.get("digits", 5))
+            price = round(float(symbol_info[price_side]), digits)
+
+            request = {
+                "action": TRADE_ACTION_DEAL,
+                "symbol": symbol,
+                "volume": float(position.volume),
+                "type": close_order_type,
+                "position": int(ticket),
+                "price": price,
+                "deviation": dev,
+                "magic": int(getattr(position, "magic", self.magic_number)),
+                "comment": comment[:31],
+                "type_time": ORDER_TIME_GTC,
+                "type_filling": filling_mode,
             }
-        else:
-            return self._order_failed(
-                f"Falha ao fechar (retcode {result.retcode}): {result.comment}"
-            )
-    
-    def _get_filling_mode(self, filling_mode_flags: int) -> int:
-        """
-        Determina filling mode apropriado baseado nas flags do símbolo.
-        
-        Args:
-            filling_mode_flags: Flags de filling_mode do símbolo
-            
-        Returns:
-            Constante MT5 de filling mode
-        """
-        # Verifica cada modo disponível na ordem de preferência
-        
-        # FOK (Fill or Kill) - Preferido para execução imediata completa
-        if filling_mode_flags & 1:  # SYMBOL_FILLING_FOK
-            return mt5.ORDER_FILLING_FOK
-        
-        # IOC (Immediate or Cancel) - Permite execução parcial
-        if filling_mode_flags & 2:  # SYMBOL_FILLING_IOC
-            return mt5.ORDER_FILLING_IOC
-        
-        # RETURN - Modo padrão para market orders
-        if filling_mode_flags & 4:  # SYMBOL_FILLING_RETURN
-            return mt5.ORDER_FILLING_RETURN
-        
-        # Fallback para RETURN (mais comum)
-        logger.warning(
-            f"Filling mode não reconhecido: {filling_mode_flags}. Usando RETURN."
+
+            result = await self.mt5_client.run_mt5(mt5.order_send, request)
+            last_result = result
+
+            if result is not None and result.retcode == TRADE_RETCODE_DONE:
+                logger.info(f"✓ Posição {ticket} ({symbol}) encerrada @ {result.price}")
+                return {
+                    "success": True,
+                    "ticket": int(ticket),
+                    "symbol": symbol,
+                    "close_price": float(result.price),
+                    "profit": float(position.profit),
+                    "comment": result.comment,
+                    "retcode": result.retcode,
+                }
+
+            if result is not None and result.retcode in NON_RETRIABLE_RETCODES:
+                break
+
+            await asyncio.sleep(0.25)
+
+        if last_result is None:
+            err = await self.mt5_client.run_mt5(mt5.last_error)
+            return self._order_failed(f"Erro IPC ao fechar posição {ticket}: {err}")
+
+        return self._order_failed(
+            f"Falha ao fechar (retcode {last_result.retcode}): {last_result.comment}",
+            retcode=last_result.retcode,
         )
-        return mt5.ORDER_FILLING_RETURN
-    
-    def _get_alternative_filling_mode(self, current_mode: int) -> int:
-        """
-        Retorna modo de filling alternativo.
-        
-        Args:
-            current_mode: Modo atual
-            
-        Returns:
-            Modo alternativo
-        """
-        if current_mode == mt5.ORDER_FILLING_FOK:
-            return mt5.ORDER_FILLING_IOC
-        elif current_mode == mt5.ORDER_FILLING_IOC:
-            return mt5.ORDER_FILLING_RETURN
-        else:
-            return mt5.ORDER_FILLING_FOK
-    
-    def _order_failed(self, reason: str) -> Dict[str, Any]:
-        """
-        Retorna estrutura de ordem falhada.
-        
-        Args:
-            reason: Motivo da falha
-            
-        Returns:
-            Dicionário com informação de falha
-        """
-        return {
-            'success': False,
-            'error': reason,
-            'timestamp': datetime.now().isoformat()
+
+    def _get_ordered_filling_modes(self, filling_mode_flags: int) -> List[int]:
+        """Retorna lista ordenada de filling modes suportados + fallbacks seguros."""
+        modes: List[int] = []
+        if filling_mode_flags & 1:
+            modes.append(ORDER_FILLING_FOK)
+        if filling_mode_flags & 2:
+            modes.append(ORDER_FILLING_IOC)
+        if filling_mode_flags & 4:
+            modes.append(ORDER_FILLING_RETURN)
+
+        for fallback in (ORDER_FILLING_IOC, ORDER_FILLING_FOK, ORDER_FILLING_RETURN):
+            if fallback not in modes:
+                modes.append(fallback)
+        return modes
+
+    def _get_filling_mode(self, filling_mode_flags: int) -> int:
+        return self._get_ordered_filling_modes(filling_mode_flags)[0]
+
+    @staticmethod
+    def _order_failed(reason: str, retcode: Optional[int] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "success": False,
+            "error": reason,
+            "timestamp": datetime.now().isoformat(),
         }
-    
+        if retcode is not None:
+            payload["retcode"] = retcode
+        return payload
+
     async def modify_position(
         self,
         ticket: int,
         new_sl: Optional[float] = None,
-        new_tp: Optional[float] = None
+        new_tp: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """
-        Modifica SL/TP de posição existente.
-        
-        Args:
-            ticket: Ticket da posição
-            new_sl: Novo stop loss (None para manter)
-            new_tp: Novo take profit (None para manter)
-            
-        Returns:
-            Dicionário com resultado
-        """
-        position = mt5.positions_get(ticket=ticket)
-        
-        if position is None or len(position) == 0:
+        if not await self.mt5_client.ensure_connected():
+            return self._order_failed("Sem conexão com MT5")
+
+        positions = await self.mt5_client.run_mt5(mt5.positions_get, ticket=int(ticket))
+        if positions is None or len(positions) == 0:
             return self._order_failed(f"Posição {ticket} não encontrada")
-        
-        position = position[0]
-        
-        # Usa valores atuais se não fornecidos novos
-        sl = new_sl if new_sl is not None else position.sl
-        tp = new_tp if new_tp is not None else position.tp
-        
+
+        position = positions[0]
+        symbol_info = await self.mt5_client.get_symbol_info(position.symbol)
+        digits = int(symbol_info.get("digits", 5)) if symbol_info else 5
+
+        sl = round(float(new_sl), digits) if new_sl is not None else float(position.sl)
+        tp = round(float(new_tp), digits) if new_tp is not None else float(position.tp)
+
         request = {
-            "action": mt5.TRADE_ACTION_SLTP,
+            "action": TRADE_ACTION_SLTP,
             "symbol": position.symbol,
-            "position": ticket,
+            "position": int(ticket),
             "sl": sl,
-            "tp": tp
+            "tp": tp,
         }
-        
-        result = mt5.order_send(request)
-        
+
+        result = await self.mt5_client.run_mt5(mt5.order_send, request)
         if result is None:
-            error = mt5.last_error()
+            error = await self.mt5_client.run_mt5(mt5.last_error)
             return self._order_failed(f"Erro ao modificar: {error}")
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
+
+        if result.retcode == TRADE_RETCODE_DONE:
             logger.info(f"✓ Posição {ticket} modificada - SL: {sl}, TP: {tp}")
-            return {'success': True, 'ticket': ticket, 'sl': sl, 'tp': tp}
-        else:
-            return self._order_failed(
-                f"Falha ao modificar (retcode {result.retcode}): {result.comment}"
-            )
+            return {"success": True, "ticket": int(ticket), "sl": sl, "tp": tp}
+
+        return self._order_failed(
+            f"Falha ao modificar (retcode {result.retcode}): {result.comment}",
+            retcode=result.retcode,
+        )

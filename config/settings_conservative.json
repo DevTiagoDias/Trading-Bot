@@ -1,15 +1,15 @@
 {
   "telegram": {
-    "enabled": true,
-    "token": "REMOVED",
-    "chat_id": "REMOVED"
+    "enabled": false,
+    "token": "",
+    "chat_id": ""
   },
   "mt5": {
-    "login": REMOVED,
-    "password": "REMOVED",
+    "login": 0,
+    "password": "",
     "server": "MetaQuotes-Demo",
     "timeout": 60000,
-    "path": "C:\\Program Files\\MetaTrader 5\\terminal64.exe"
+    "path": ""
   },
   "trading": {
     "symbols": [
@@ -21,36 +21,39 @@
       "USDCAD"
     ],
     "timeframe": "M15",
-    "max_positions": 4,
+    "max_positions": 3,
     "magic_number": 987654321,
-    "slippage": 15,
-    "deviation": 30
+    "deviation": 20
   },
   "risk": {
-    "kelly_fraction": 0.20,
-    "max_risk_per_trade": 0.02,
-    "estimated_win_rate": 0.60,
-    "min_kelly_exposure": 0.01,
-    "max_kelly_exposure": 0.05,
+    "kelly_fraction": 0.15,
+    "max_risk_per_trade": 0.01,
+    "estimated_win_rate": 0.55,
+    "min_kelly_exposure": 0.0025,
+    "max_kelly_exposure": 0.03,
+    "max_drawdown_pct": 15.0,
+    "max_margin_usage_pct": 0.35,
     "stop_loss_atr_multiplier": 1.5,
     "take_profit_atr_multiplier": 2.0
   },
   "strategy": {
     "ema_period": 200,
     "rsi_period": 14,
-    "rsi_overbought": 75,
-    "rsi_oversold": 25,
+    "rsi_overbought": 70,
+    "rsi_oversold": 30,
     "atr_period": 14,
+    "adx_threshold": 22.0,
     "cusum_threshold": 0.0025,
     "cusum_drift": 0.0001,
     "meta_model_threshold": 0.60,
+    "max_bars_barrier": 20,
     "min_data_points": 500,
     "lookback_bars": 1000
   },
   "ml": {
-    "n_estimators": 100,
-    "max_depth": 10,
-    "min_samples_split": 20,
+    "n_estimators": 150,
+    "max_depth": 6,
+    "min_samples_split": 100,
     "random_state": 42,
     "model_path": "models/meta_classifier.pkl",
     "retrain_interval_hours": 168

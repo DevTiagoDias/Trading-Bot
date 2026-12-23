@@ -1,14 +1,17 @@
 """
-Gestão de Risco Quantitativa com Critério de Kelly.
+Gestão de Risco Quantitativa com Critério de Kelly Fracionário e Controle de Margem.
 
-Implementa:
-- Critério de Kelly Fracionário para dimensionamento de posição
-- Cálculo dinâmico de lote baseado em volatilidade
-- Validação de exposição e limites de risco
+Melhorias desta versão:
+- Bloqueia operação quando Kelly <= 0 (expectativa matemática negativa), em vez de
+  forçar exposição mínima com edge negativo.
+- Arredondamento exato para baixo (Decimal ROUND_DOWN) no step do lote, evitando
+  erros de ponto flutuante IEEE-754 (ex.: 0.030000000000000002) e violação de teto de risco.
+- Limitação automática do volume pela margem livre disponível (evita Erro 10019: No money).
+- Limite de drawdown configurável.
 """
 
-import math
-from typing import Dict, Any, Optional
+from decimal import Decimal, ROUND_DOWN
+from typing import Any, Dict, Optional
 from core.logger import get_logger
 
 logger = get_logger(__name__)
@@ -16,88 +19,71 @@ logger = get_logger(__name__)
 
 class KellyRiskManager:
     """
-    Gestor de risco baseado no Critério de Kelly Fracionário.
-    
-    O Critério de Kelly determina a fração ótima do capital a arriscar
-    em cada trade baseado na taxa de acerto esperada e no payoff ratio.
-    
-    Fórmula: f* = (p * b - q) / b
-    Onde:
-        f* = fração Kelly
-        p = probabilidade de ganho
-        q = probabilidade de perda (1 - p)
-        b = razão ganho/perda (payoff ratio)
-    
-    Usamos Kelly Fracionário (tipicamente 25% do Kelly completo) para
-    reduzir volatilidade e evitar superexposição.
+    Gestor de risco baseado no Critério de Kelly Fracionário:
+        f* = (p * b - q) / b
     """
-    
+
     def __init__(
         self,
-        kelly_fraction: float = 0.25,
+        kelly_fraction: float = 0.20,
         max_risk_per_trade: float = 0.02,
         estimated_win_rate: float = 0.55,
-        min_kelly_exposure: float = 0.01,
-        max_kelly_exposure: float = 0.10
+        min_kelly_exposure: float = 0.005,
+        max_kelly_exposure: float = 0.05,
+        max_drawdown_pct: float = 20.0,
+        max_margin_usage_pct: float = 0.50,
     ):
-        """
-        Inicializa gestor de risco Kelly.
-        
-        Args:
-            kelly_fraction: Fração do Kelly a usar (0.25 = 25% do Kelly)
-            max_risk_per_trade: Risco máximo por trade (% do capital)
-            estimated_win_rate: Taxa de acerto estimada da estratégia
-            min_kelly_exposure: Exposição mínima permitida
-            max_kelly_exposure: Exposição máxima permitida
-        """
-        self.kelly_fraction = kelly_fraction
-        self.max_risk_per_trade = max_risk_per_trade
-        self.estimated_win_rate = estimated_win_rate
-        self.min_kelly_exposure = min_kelly_exposure
-        self.max_kelly_exposure = max_kelly_exposure
-        
+        self.kelly_fraction = float(kelly_fraction)
+        self.max_risk_per_trade = float(max_risk_per_trade)
+        self.estimated_win_rate = float(estimated_win_rate)
+        self.min_kelly_exposure = float(min_kelly_exposure)
+        self.max_kelly_exposure = float(max_kelly_exposure)
+        self.max_drawdown_pct = float(max_drawdown_pct)
+        self.max_margin_usage_pct = float(max_margin_usage_pct)
+
         logger.info(
-            f"KellyRiskManager inicializado - "
-            f"Fração: {kelly_fraction}, Max Risk: {max_risk_per_trade*100:.1f}%, "
-            f"Win Rate: {estimated_win_rate*100:.1f}%"
+            f"KellyRiskManager inicializado | "
+            f"Fração: {self.kelly_fraction:.2f} | "
+            f"Max Risk/Trade: {self.max_risk_per_trade:.1%} | "
+            f"Max Drawdown: {self.max_drawdown_pct:.1f}% | "
+            f"Max Margem/Trade: {self.max_margin_usage_pct:.0%}"
         )
-    
+
     def calculate_kelly_fraction(
         self,
         win_rate: Optional[float] = None,
-        payoff_ratio: float = 1.5
+        payoff_ratio: float = 1.5,
     ) -> float:
         """
-        Calcula fração de Kelly para dimensionamento.
-        
-        Args:
-            win_rate: Taxa de acerto (se None, usa estimativa)
-            payoff_ratio: Razão ganho médio / perda média
-            
-        Returns:
-            Fração de Kelly ajustada
+        Calcula a fração de Kelly ajustada.
+        Retorna 0.0 se a expectativa matemática (edge) for nula ou negativa.
         """
-        p = win_rate if win_rate is not None else self.estimated_win_rate
-        q = 1 - p
-        b = payoff_ratio
-        
-        # Fórmula de Kelly
+        if payoff_ratio <= 0.0:
+            return 0.0
+
+        p = float(win_rate if win_rate is not None else self.estimated_win_rate)
+        p = min(max(p, 0.0), 1.0)
+        q = 1.0 - p
+        b = float(payoff_ratio)
+
         kelly = (p * b - q) / b
-        
-        # Kelly fracionário
+        if kelly <= 0.0:
+            logger.debug(
+                f"Kelly <= 0 ({kelly:.2%}) para WinRate={p:.2%}, Payoff={b:.2f}. "
+                f"Expectativa negativa — exposição zerada."
+            )
+            return 0.0
+
         fractional_kelly = kelly * self.kelly_fraction
-        
-        # Aplica limites
         fractional_kelly = max(self.min_kelly_exposure, fractional_kelly)
         fractional_kelly = min(self.max_kelly_exposure, fractional_kelly)
-        
+
         logger.debug(
-            f"Kelly Calc - WinRate: {p:.2%}, Payoff: {b:.2f}, "
-            f"Full Kelly: {kelly:.2%}, Fractional: {fractional_kelly:.2%}"
+            f"Kelly Calc | WinRate: {p:.2%} | Payoff: {b:.2f} | "
+            f"Full Kelly: {kelly:.2%} | Fractional: {fractional_kelly:.2%}"
         )
-        
         return fractional_kelly
-    
+
     def calculate_position_size(
         self,
         account_balance: float,
@@ -105,239 +91,259 @@ class KellyRiskManager:
         stop_loss: float,
         symbol_info: Dict[str, Any],
         win_rate: Optional[float] = None,
-        payoff_ratio: float = 1.5
+        payoff_ratio: float = 1.5,
+        margin_free: Optional[float] = None,
+        margin_per_lot: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Calcula tamanho da posição baseado em Kelly e características do símbolo.
-        
-        Args:
-            account_balance: Saldo da conta
-            entry_price: Preço de entrada
-            stop_loss: Preço de stop loss
-            symbol_info: Informações do símbolo (do MT5)
-            win_rate: Taxa de acerto (opcional)
-            payoff_ratio: Razão ganho/perda esperada
-            
-        Returns:
-            Dicionário com tamanho da posição e metadados
+        Calcula volume em lotes respeitando Kelly, risco máximo por trade,
+        step/limites da corretora e margem livre disponível.
         """
-        # Extrai informações do símbolo
-        point = symbol_info['point']
-        tick_value = symbol_info['trade_tick_value']
-        tick_size = symbol_info['trade_tick_size']
-        volume_min = symbol_info['volume_min']
-        volume_max = symbol_info['volume_max']
-        volume_step = symbol_info['volume_step']
-        digits = symbol_info['digits']
-        
-        # Calcula distância do SL em pontos
+        if account_balance <= 0.0:
+            return self._invalid_position("Saldo da conta não positivo")
+
+        point = float(symbol_info.get("point", 0.0))
+        tick_value = float(symbol_info.get("trade_tick_value", 0.0))
+        tick_size = float(symbol_info.get("trade_tick_size", 0.0))
+        volume_min = float(symbol_info.get("volume_min", 0.01))
+        volume_max = float(symbol_info.get("volume_max", 100.0))
+        volume_step = float(symbol_info.get("volume_step", 0.01))
+
+        if point <= 0.0 or tick_size <= 0.0 or tick_value <= 0.0:
+            logger.error("Metadados de tick/point inválidos no símbolo")
+            return self._invalid_position("Metadados do símbolo inválidos")
+
         sl_distance_points = abs(entry_price - stop_loss) / point
-        
-        # Calcula risco em moeda da conta por ponto
+        if sl_distance_points <= 0.0:
+            return self._invalid_position("Distância de Stop Loss igual a zero")
+
         risk_per_point = tick_value * (point / tick_size)
-        
-        # Calcula risco total em moeda para 1 lote
         risk_for_one_lot = sl_distance_points * risk_per_point
-        
-        if risk_for_one_lot <= 0:
-            logger.error("Risco calculado inválido (≤ 0)")
-            return self._invalid_position()
-        
-        # Calcula fração de Kelly
+        if risk_for_one_lot <= 0.0:
+            return self._invalid_position("Risco por lote inválido")
+
         kelly_frac = self.calculate_kelly_fraction(win_rate, payoff_ratio)
-        
-        # Capital a arriscar baseado em Kelly
+        if kelly_frac <= 0.0:
+            logger.info("Position Sizing rejeitado: Kelly <= 0 (expectativa negativa).")
+            return self._invalid_position("Expectativa matemática negativa (Kelly <= 0)")
+
         kelly_risk_amount = account_balance * kelly_frac
-        
-        # Limita ao risco máximo permitido
         max_risk_amount = account_balance * self.max_risk_per_trade
-        risk_amount = min(kelly_risk_amount, max_risk_amount)
-        
-        # Calcula lote baseado no risco
-        calculated_volume = risk_amount / risk_for_one_lot
-        
-        # Arredonda para step do símbolo
-        volume = self._round_to_step(calculated_volume, volume_step)
-        
-        # Aplica limites de volume
-        volume = max(volume_min, volume)
-        volume = min(volume_max, volume)
-        
-        # Recalcula risco real com volume ajustado
+        target_risk_amount = min(kelly_risk_amount, max_risk_amount)
+
+        raw_volume = target_risk_amount / risk_for_one_lot
+
+        # Limita volume pela margem livre disponível (evita Erro 10019: No money)
+        if (
+            margin_free is not None
+            and margin_per_lot is not None
+            and margin_per_lot > 0.0
+        ):
+            if margin_free <= 0.0:
+                return self._invalid_position("Sem margem livre disponível")
+            max_volume_by_margin = (margin_free * self.max_margin_usage_pct) / margin_per_lot
+            if max_volume_by_margin < volume_min:
+                logger.warning(
+                    f"Margem livre insuficiente ({margin_free:.2f}) para lote mínimo "
+                    f"({volume_min} requer ~{volume_min * margin_per_lot:.2f} dentro do teto de margem)."
+                )
+                return self._invalid_position("Margem livre insuficiente para lote mínimo")
+            if raw_volume > max_volume_by_margin:
+                logger.info(
+                    f"Volume limitado por margem livre: {raw_volume:.2f} -> {max_volume_by_margin:.2f} lotes"
+                )
+                raw_volume = max_volume_by_margin
+
+        raw_volume = min(raw_volume, volume_max)
+        volume = self._floor_to_step(raw_volume, volume_step)
+
+        if volume < volume_min:
+            # Permite volume_min apenas se ele não violar o risco máximo permitido
+            min_lot_risk = volume_min * risk_for_one_lot
+            if min_lot_risk <= max_risk_amount:
+                volume = volume_min
+            else:
+                logger.warning(
+                    f"Lote mínimo ({volume_min}) implica risco de {min_lot_risk:.2f} "
+                    f"(>{max_risk_amount:.2f} permitido). Trade abortado."
+                )
+                return self._invalid_position(
+                    "Lote mínimo excede risco máximo permitido para o saldo atual"
+                )
+
         actual_risk = volume * risk_for_one_lot
-        actual_risk_pct = (actual_risk / account_balance) * 100
-        
+        actual_risk_pct = (actual_risk / account_balance) * 100.0
+
         logger.info(
-            f"Position Sizing - Balance: {account_balance:.2f}, "
-            f"Kelly Risk: {kelly_risk_amount:.2f} ({kelly_frac:.2%}), "
-            f"Volume: {volume:.2f} lots, "
+            f"Position Sizing | Balance: {account_balance:.2f} | "
+            f"Kelly: {kelly_frac:.2%} | Volume: {volume:.2f} lots | "
             f"Actual Risk: {actual_risk:.2f} ({actual_risk_pct:.2f}%)"
         )
-        
+
         return {
-            'volume': volume,
-            'risk_amount': actual_risk,
-            'risk_percentage': actual_risk_pct,
-            'kelly_fraction': kelly_frac,
-            'sl_distance_points': sl_distance_points,
-            'risk_per_point': risk_per_point,
-            'valid': True
+            "volume": volume,
+            "risk_amount": actual_risk,
+            "risk_percentage": actual_risk_pct,
+            "kelly_fraction": kelly_frac,
+            "sl_distance_points": sl_distance_points,
+            "risk_per_point": risk_per_point,
+            "valid": True,
         }
-    
+
     def validate_trade(
         self,
         account_balance: float,
         account_equity: float,
         existing_positions: int,
         max_positions: int,
-        proposed_risk: float
+        proposed_risk: float,
+        margin_free: Optional[float] = None,
+        required_margin: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Valida se um novo trade pode ser aberto baseado em regras de risco.
-        
-        Args:
-            account_balance: Saldo da conta
-            account_equity: Equity da conta
-            existing_positions: Número de posições abertas
-            max_positions: Máximo de posições permitidas
-            proposed_risk: Risco proposto para novo trade
-            
-        Returns:
-            Dicionário com resultado da validação
+        Valida limites globais da conta antes do envio da ordem.
         """
+        if account_balance <= 0.0:
+            return {
+                "approved": False,
+                "validations": [
+                    {
+                        "rule": "positive_balance",
+                        "passed": False,
+                        "message": "Saldo não positivo",
+                    }
+                ],
+                "drawdown": 100.0,
+                "risk_percentage": 0.0,
+            }
+
         validations = []
-        
-        # Verifica número de posições
-        if existing_positions >= max_positions:
-            validations.append({
-                'rule': 'max_positions',
-                'passed': False,
-                'message': f"Máximo de {max_positions} posições atingido"
-            })
-        else:
-            validations.append({
-                'rule': 'max_positions',
-                'passed': True,
-                'message': f"Posições: {existing_positions}/{max_positions}"
-            })
-        
-        # Verifica drawdown
-        drawdown = ((account_balance - account_equity) / account_balance) * 100
-        max_drawdown_allowed = 20.0  # 20%
-        
-        if drawdown > max_drawdown_allowed:
-            validations.append({
-                'rule': 'max_drawdown',
-                'passed': False,
-                'message': f"Drawdown de {drawdown:.2f}% excede limite de {max_drawdown_allowed}%"
-            })
-        else:
-            validations.append({
-                'rule': 'max_drawdown',
-                'passed': True,
-                'message': f"Drawdown: {drawdown:.2f}%"
-            })
-        
-        # Verifica risco do trade
-        risk_pct = (proposed_risk / account_balance) * 100
-        
-        if risk_pct > self.max_risk_per_trade * 100:
-            validations.append({
-                'rule': 'max_trade_risk',
-                'passed': False,
-                'message': f"Risco de {risk_pct:.2f}% excede máximo de {self.max_risk_per_trade*100:.2f}%"
-            })
-        else:
-            validations.append({
-                'rule': 'max_trade_risk',
-                'passed': True,
-                'message': f"Risco: {risk_pct:.2f}%"
-            })
-        
-        # Verifica se equity está positivo
-        if account_equity <= 0:
-            validations.append({
-                'rule': 'positive_equity',
-                'passed': False,
-                'message': "Equity não positivo"
-            })
-        else:
-            validations.append({
-                'rule': 'positive_equity',
-                'passed': True,
-                'message': f"Equity: {account_equity:.2f}"
-            })
-        
-        # Determina se pode operar
-        all_passed = all(v['passed'] for v in validations)
-        
+
+        # 1. Máximo de posições simultâneas
+        pos_ok = existing_positions < max_positions
+        validations.append(
+            {
+                "rule": "max_positions",
+                "passed": pos_ok,
+                "message": (
+                    f"Posições: {existing_positions}/{max_positions}"
+                    if pos_ok
+                    else f"Máximo de {max_positions} posições atingido"
+                ),
+            }
+        )
+
+        # 2. Drawdown flutuante atual
+        drawdown = max(0.0, ((account_balance - account_equity) / account_balance) * 100.0)
+        dd_ok = drawdown <= self.max_drawdown_pct
+        validations.append(
+            {
+                "rule": "max_drawdown",
+                "passed": dd_ok,
+                "message": (
+                    f"Drawdown: {drawdown:.2f}%"
+                    if dd_ok
+                    else f"Drawdown de {drawdown:.2f}% excede limite de {self.max_drawdown_pct:.1f}%"
+                ),
+            }
+        )
+
+        # 3. Risco por operação (com tolerância numérica de 1e-6)
+        risk_pct = (proposed_risk / account_balance) * 100.0
+        max_risk_pct = self.max_risk_per_trade * 100.0
+        risk_ok = risk_pct <= (max_risk_pct + 1e-6)
+        validations.append(
+            {
+                "rule": "max_trade_risk",
+                "passed": risk_ok,
+                "message": (
+                    f"Risco: {risk_pct:.2f}%"
+                    if risk_ok
+                    else f"Risco de {risk_pct:.2f}% excede máximo de {max_risk_pct:.2f}%"
+                ),
+            }
+        )
+
+        # 4. Equity positivo
+        eq_ok = account_equity > 0.0
+        validations.append(
+            {
+                "rule": "positive_equity",
+                "passed": eq_ok,
+                "message": f"Equity: {account_equity:.2f}" if eq_ok else "Equity não positivo",
+            }
+        )
+
+        # 5. Margem livre (quando informada)
+        if margin_free is not None and required_margin is not None:
+            margin_ok = margin_free >= required_margin and margin_free > 0.0
+            validations.append(
+                {
+                    "rule": "free_margin",
+                    "passed": margin_ok,
+                    "message": (
+                        f"Margem requerida: {required_margin:.2f} <= Livre: {margin_free:.2f}"
+                        if margin_ok
+                        else f"Margem insuficiente (requer {required_margin:.2f}, livre {margin_free:.2f})"
+                    ),
+                }
+            )
+
+        all_passed = all(v["passed"] for v in validations)
         if all_passed:
             logger.info("✓ Validação de risco APROVADA")
         else:
-            failed = [v for v in validations if not v['passed']]
-            logger.warning(
-                f"✗ Validação de risco REJEITADA: "
-                f"{', '.join(v['message'] for v in failed)}"
-            )
-        
+            failed = [v["message"] for v in validations if not v["passed"]]
+            logger.warning(f"✗ Validação de risco REJEITADA: {', '.join(failed)}")
+
         return {
-            'approved': all_passed,
-            'validations': validations,
-            'drawdown': drawdown,
-            'risk_percentage': risk_pct
+            "approved": all_passed,
+            "validations": validations,
+            "drawdown": drawdown,
+            "risk_percentage": risk_pct,
         }
-    
+
+    @staticmethod
+    def _floor_to_step(value: float, step: float) -> float:
+        """
+        Arredonda o volume para baixo no múltiplo exato de `step` usando Decimal,
+        eliminando imprecisões binárias de float e nunca excedendo o risco alvo.
+        """
+        if step <= 0.0:
+            return max(0.0, float(value))
+        if value <= 0.0:
+            return 0.0
+
+        d_val = Decimal(str(value))
+        d_step = Decimal(str(step))
+        steps_count = (d_val / d_step).to_integral_value(rounding=ROUND_DOWN)
+        return float(steps_count * d_step)
+
     def _round_to_step(self, value: float, step: float) -> float:
-        """
-        Arredonda valor para o step mais próximo.
-        
-        Args:
-            value: Valor a arredondar
-            step: Step de arredondamento
-            
-        Returns:
-            Valor arredondado
-        """
-        if step == 0:
-            return value
-        
-        return round(value / step) * step
-    
-    def _invalid_position(self) -> Dict[str, Any]:
-        """
-        Retorna estrutura de posição inválida.
-        """
+        """Alias mantido por compatibilidade."""
+        return self._floor_to_step(value, step)
+
+    @staticmethod
+    def _invalid_position(reason: str = "") -> Dict[str, Any]:
         return {
-            'volume': 0.0,
-            'risk_amount': 0.0,
-            'risk_percentage': 0.0,
-            'kelly_fraction': 0.0,
-            'sl_distance_points': 0.0,
-            'risk_per_point': 0.0,
-            'valid': False
+            "volume": 0.0,
+            "risk_amount": 0.0,
+            "risk_percentage": 0.0,
+            "kelly_fraction": 0.0,
+            "sl_distance_points": 0.0,
+            "risk_per_point": 0.0,
+            "valid": False,
+            "reason": reason,
         }
-    
+
+    @staticmethod
     def calculate_payoff_ratio(
-        self,
         entry_price: float,
         stop_loss: float,
-        take_profit: float
+        take_profit: float,
     ) -> float:
-        """
-        Calcula razão risco/recompensa (payoff ratio).
-        
-        Args:
-            entry_price: Preço de entrada
-            stop_loss: Preço de stop loss
-            take_profit: Preço de take profit
-            
-        Returns:
-            Payoff ratio (reward/risk)
-        """
         risk = abs(entry_price - stop_loss)
         reward = abs(take_profit - entry_price)
-        
-        if risk == 0:
+        if risk <= 0.0:
             return 0.0
-        
         return reward / risk

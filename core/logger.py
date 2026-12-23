@@ -148,8 +148,8 @@ def configure_logging_from_config(config_path: str = "config/settings.json") -> 
         config_path: Caminho para arquivo de configuração
     """
     try:
-        with open(config_path, 'r', encoding='utf-8') as f:
-            config = json.load(f)
+        from core.config import load_settings
+        config = load_settings(config_path)
         
         log_config = config.get('logging', {})
         

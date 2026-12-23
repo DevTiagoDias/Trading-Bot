@@ -1,395 +1,98 @@
-# 📂 Arquitetura Completa de Pastas - Trading Bot
+# 📂 Estrutura Completa do Projeto — Trading Bot v5.0
 
-## 🌳 Estrutura em Árvore
+## 🌳 Visão em Árvore
 
-```
-trading_bot/                                    # Raiz do projeto
+```text
+Trading-Bot/                                    # Raiz do repositório
+├── .github/
+│   └── workflows/
+│       └── ci.yml                              # Pipeline CI no GitHub Actions (pytest + backtest)
 │
-├── 📁 config/                                  # ⚙️ Configurações
-│   ├── settings.json                           # Config PRINCIPAL (edite suas credenciais aqui)
-│   └── settings_conservative.json              # Config conservadora para iniciantes
+├── backtesting/                                # 📈 Motor Walk-Forward Out-of-Sample
+│   ├── __init__.py                             # Exporta: WalkForwardBacktester, BacktestConfig, BacktestResult, SymbolSpec
+│   └── engine.py                               # Simulação barra-a-barra com spread, slippage, comissão e swap 3x
 │
-├── 📁 core/                                    # 🔧 Núcleo do Sistema
-│   ├── __init__.py                             # ✨ API pública: MT5Client, get_logger, decorators
-│   ├── decorators.py                           # Singleton + Retry + Backoff Exponencial
-│   ├── logger.py                               # Sistema de logging rotativo
-│   └── mt5_client.py                           # Cliente MT5 com reconexão automática
+├── config/                                     # ⚙️ Parâmetros Operacionais (SEM SEGREDOS)
+│   ├── settings.json                           # Perfil padrão M15 (6 pares Majors)
+│   └── settings_conservative.json              # Perfil conservador de baixo risco
 │
-├── 📁 data/                                    # 📊 Engenharia de Features
-│   ├── __init__.py                             # ✨ API pública: FeatureEngine, CUSUMFilter, BarrierLabeler
-│   └── features.py                             # Features + Filtro CUSUM + Triple-Barrier Labeling
+├── core/                                       # 🔧 Infraestrutura e Segurança
+│   ├── __init__.py                             # API pública do pacote core
+│   ├── config.py                               # Carregamento unificado de JSON + variáveis .env
+│   ├── decorators.py                           # @singleton, @retry_with_backoff, @measure_time
+│   ├── logger.py                               # Logging rotativo (console + logs/trading_bot.log)
+│   ├── mt5_client.py                           # Cliente MT5 assíncrono e thread-safe (asyncio.Lock)
+│   └── telegram.py                             # Bot Telegram assíncrono com comandos operacionais
 │
-├── 📁 strategies/                              # 🤖 Inteligência Artificial
-│   ├── __init__.py                             # ✨ API pública: PrimaryStrategy, MetaLabeler, AITradingLogic
-│   └── ai_logic.py                             # Estratégia Primária + Meta-Labeling (RandomForest)
+├── data/                                       # 📊 Engenharia Quantitativa de Dados
+│   ├── __init__.py                             # Exporta: FeatureEngine, CUSUMFilter, BarrierLabeler
+│   └── features.py                             # 29 features estacionárias, filtro CUSUM e Triple-Barrier
 │
-├── 📁 execution/                               # 💼 Execução de Ordens
-│   ├── __init__.py                             # ✨ API pública: OrderManager
-│   └── order_manager.py                        # Gestor ECN/STP (trata erros 10004, 10013, etc.)
+├── execution/                                  # 💼 Execução ECN/STP e Pós-Entrada
+│   ├── __init__.py                             # Exporta: OrderManager
+│   └── order_manager.py                        # Envio ECN, digits/stops_level, fallback filling e Break-Even
 │
-├── 📁 risk/                                    # 🛡️ Gestão de Risco
-│   ├── __init__.py                             # ✨ API pública: KellyRiskManager
-│   └── manager.py                              # Critério de Kelly + Dimensionamento de Posição
+├── risk/                                       # 🛡️ Gestão de Risco de Portfólio
+│   ├── __init__.py                             # Exporta: KellyRiskManager
+│   └── manager.py                              # Kelly Fracionário, Decimal, margem, correlação FX e circuit breaker
 │
-├── 📁 models/                                  # 🧠 Modelos de Machine Learning
-│   └── meta_classifier.pkl                     # RandomForest treinado (gerado por train_model.py)
+├── strategies/                                 # 🤖 Inteligência Artificial Calibrada
+│   ├── __init__.py                             # Exporta: PrimaryStrategy, MetaLabeler, AITradingLogic, BarrierLabeler
+│   └── ai_logic.py                             # Estratégia primária + RF calibrado (BUY/SELL) + Brier Score
 │
-├── 📁 logs/                                    # 📝 Logs do Sistema
-│   └── trading_bot.log                         # Log rotativo principal (10MB x 5 backups)
+├── tests/                                      # 🧪 Auditoria e Qualidade Automatizada
+│   └── test_trading_bot.py                     # 15 testes cobrindo causalidade, risco, execução e backtest
 │
-├── 📄 main.py                                  # ⭐ ORQUESTRADOR PRINCIPAL - Execute este!
-├── 📄 train_model.py                           # 🎓 Script de treinamento do meta-modelo
-├── 📄 diagnostic.py                            # 🔍 Validação e diagnóstico do sistema
+├── DOCUMENTAÇÃO/                               # 📚 Manuais Técnicos Detalhados
+│   ├── README.md                               # Resumo executivo da documentação
+│   ├── QUICKSTART.md                           # Guia rápido de 5 minutos
+│   ├── ARCHITECTURE.md                         # Arquitetura técnica e fluxo de dados
+│   ├── PROJECT_STRUCTURE.md                    # Este guia de organização de pastas
+│   ├── BEST_PRACTICES.md                       # Checklist de produção e governança de risco
+│   └── INIT_FILES_EXPLAINED.md                 # Convenções de pacotes e API pública (__all__)
 │
-├── 📄 requirements.txt                         # 📦 Dependências Python
-├── 📄 .gitignore                               # 🚫 Arquivos ignorados pelo Git
+├── models/                                     # 🧠 Artefatos de ML (ignorados no Git, exceto .gitkeep)
+│   └── .gitkeep
 │
-└── 📚 Documentação/
-    ├── README.md                               # 📖 Manual completo do sistema
-    ├── QUICKSTART.md                           # ⚡ Guia de início rápido (5 minutos)
-    ├── ARCHITECTURE.md                         # 🏗️ Visão técnica da arquitetura
-    └── BEST_PRACTICES.md                       # ✅ Melhores práticas de produção
+├── .env.example                                # 🔐 Modelo seguro de variáveis de ambiente
+├── .gitignore                                  # 🚫 Proteção contra commit de .env, logs, venv e .pkl
+├── README.md                                   # 📖 Vitrine principal do repositório no GitHub
+├── backtest.py                                 # 🏁 CLI do Backtester (MT5, CSV ou Sintético)
+├── diagnostic.py                               # 🩺 Validação completa de ambiente e conta MT5
+├── main.py                                     # ⭐ Orquestrador principal de operação ao vivo
+├── pytest.ini                                  # ⚙️ Configuração do pytest
+├── requirements.txt                            # 📦 Dependências Python multiplataforma
+├── train_model.py                              # 🎓 Treinamento multi-símbolo dos modelos BUY e SELL
+└── tree_view.txt                               # 🗺️ Resumo visual rápido em texto
 ```
 
 ---
 
-## 📊 Estatísticas do Projeto
+## 📊 Estatísticas do Código (v5.0)
 
-```
-Total de Módulos Python:      13 arquivos
-Total de Linhas de Código:    ~3.500 linhas
-Documentação:                 4 arquivos .md
-Arquivos de Config:           2 arquivos JSON
-```
-
----
-
-## 🗂️ Detalhamento por Pasta
-
-### 📁 `config/` - Configurações
-```
-config/
-├── settings.json                    # 🔴 EDITAR: Login, senha, servidor MT5
-└── settings_conservative.json       # 🟢 USAR: Para iniciantes (risco baixo)
-```
-
-**O que configurar:**
-- Credenciais MT5 (`login`, `password`, `server`)
-- Símbolos para operar (`symbols`)
-- Parâmetros de risco (`kelly_fraction`, `max_risk_per_trade`)
-- Threshold do meta-modelo (`meta_model_threshold`)
+| Componente | Arquivos Python | Linhas Aprox. | Papel Principal |
+| :--- | :---: | :---: | :--- |
+| `core/` | 6 | ~1.290 | Config `.env`, MT5 thread-safe, logging rotativo, Telegram |
+| `backtesting/` | 2 | ~940 | Motor Walk-Forward Out-of-Sample com custos ECN reais |
+| `strategies/` | 2 | ~900 | Estratégia primária + Meta-Labeling calibrado (`BUY`/`SELL`) |
+| `tests/` | 1 | ~750 | 15 testes automatizados de regressão e invariantes quantitativos |
+| `risk/` | 2 | ~560 | Kelly seguro, margem livre, correlação cambial e circuit breaker |
+| `data/` | 2 | ~510 | 29 features estacionárias, filtro CUSUM e Triple-Barrier |
+| `execution/` | 2 | ~420 | Ordem ECN/STP, normalização de stops/digits e Break-Even |
+| Scripts raiz (`main`, `train_model`, `diagnostic`, `backtest`) | 4 | ~1.215 | Orquestração ao vivo, treino, diagnóstico e CLI de backtest |
+| **Total** | **21** | **~6.585** | **Sistema Quantitativo Completo** |
 
 ---
 
-### 📁 `core/` - Infraestrutura Fundamental
-```
-core/
-├── __init__.py                      # Exporta: MT5Client, get_logger, singleton, retry_with_backoff
-├── decorators.py                    # Padrões: @singleton, @retry_with_backoff
-├── logger.py                        # Logging: Console + Arquivo rotativo
-└── mt5_client.py                    # MT5: Conexão, dados, posições
-```
-
-**Responsabilidades:**
-- Conexão única ao MT5 (Singleton)
-- Reconexão automática em falhas (Retry + Backoff)
-- Sistema de logging unificado
-- Abstração completa da API MetaTrader5
-
----
-
-### 📁 `data/` - Engenharia Quantitativa
-```
-data/
-├── __init__.py                      # Exporta: FeatureEngine, CUSUMFilter, BarrierLabeler
-└── features.py                      # Features, CUSUM, Triple-Barrier
-```
-
-**Responsabilidades:**
-- Calcular indicadores técnicos (EMA, RSI, ATR)
-- Filtro CUSUM para detecção de regime shifts
-- Criar features para Machine Learning
-- Gerar labels baseados em barreiras triplas
-
----
-
-### 📁 `strategies/` - Inteligência Artificial
-```
-strategies/
-├── __init__.py                      # Exporta: PrimaryStrategy, MetaLabeler, AITradingLogic
-└── ai_logic.py                      # Estratégia + Meta-Labeling
-```
-
-**Responsabilidades:**
-- **PrimaryStrategy**: Gerar sinais direcionais (BUY/SELL)
-- **MetaLabeler**: RandomForest para prever P(sucesso)
-- **AITradingLogic**: Orquestrar primária + meta
-- Treinamento e predição do modelo ML
-
----
-
-### 📁 `execution/` - Execução de Ordens
-```
-execution/
-├── __init__.py                      # Exporta: OrderManager
-└── order_manager.py                 # Envio e gestão de ordens ECN
-```
-
-**Responsabilidades:**
-- Enviar ordens de mercado ao broker
-- Mapeamento automático de `filling_mode` (FOK/IOC/RETURN)
-- Tratamento de requotes (Erro 10004)
-- Tratamento de rejeições (Erro 10013, 10006, etc.)
-- Fechar e modificar posições
-
----
-
-### 📁 `risk/` - Gestão de Risco
-```
-risk/
-├── __init__.py                      # Exporta: KellyRiskManager
-└── manager.py                       # Kelly + Dimensionamento de Posição
-```
-
-**Responsabilidades:**
-- Calcular fração de Kelly baseado em win rate
-- Determinar tamanho de lote científico
-- Validar trades (max positions, drawdown, etc.)
-- Calcular payoff ratio (TP/SL)
-
----
-
-### 📁 `models/` - Machine Learning
-```
-models/
-└── meta_classifier.pkl              # RandomForest treinado (gerado automaticamente)
-```
-
-**Gerado por:** `train_model.py`
-
-**Conteúdo:**
-- Modelo RandomForest serializado
-- Features utilizadas no treinamento
-- Timestamp do treinamento
-
----
-
-### 📁 `logs/` - Auditoria
-```
-logs/
-└── trading_bot.log                  # Log rotativo (10MB por arquivo, 5 backups)
-```
-
-**Gerado por:** Sistema de logging do robô
-
-**Conteúdo:**
-- Todas as operações do sistema
-- Sinais gerados e executados
-- Erros e avisos
-- Métricas de performance
-
----
-
-## 📝 Scripts Principais
-
-### ⭐ `main.py` - ORQUESTRADOR
-```python
-# Execute este para iniciar o robô
-python main.py
-```
-
-**Fluxo:**
-1. Carrega configurações
-2. Conecta ao MT5
-3. Inicializa todos os componentes
-4. Loop assíncrono de trading
-5. Processa símbolos → Detecta eventos → Executa ordens
-
----
-
-### 🎓 `train_model.py` - Treinamento ML
-```python
-# Execute antes da primeira vez
-python train_model.py
-```
-
-**Fluxo:**
-1. Conecta ao MT5
-2. Baixa dados históricos
-3. Calcula features
-4. Treina RandomForest
-5. Salva modelo em `models/meta_classifier.pkl`
-
----
-
-### 🔍 `diagnostic.py` - Validação
-```python
-# Execute para validar instalação
-python diagnostic.py
-```
-
-**Verifica:**
-- ✅ Dependências instaladas
-- ✅ Configuração válida
-- ✅ Conexão MT5 funcionando
-- ✅ Símbolos disponíveis
-- ✅ Estrutura de pastas correta
-
----
-
-## 📚 Documentação
-
-### `README.md`
-- Manual completo do sistema
-- Instalação, configuração, uso
-- Explicações de cada módulo
-- Métricas e KPIs
-
-### `QUICKSTART.md`
-- Início rápido em 5 minutos
-- Checklist de segurança
-- Troubleshooting comum
-
-### `ARCHITECTURE.md`
-- Visão técnica detalhada
-- Fluxo de dados
-- Decisões arquiteturais
-- Padrões de design
-
-### `BEST_PRACTICES.md`
-- Checklist pré-produção
-- Melhores práticas operacionais
-- Sinais de alerta
-- Otimizações avançadas
-
----
-
-## 🎯 Imports Atualizados (Graças aos __init__.py!)
-
-### ✅ NOVA FORMA (Limpa e Profissional):
-
-```python
-# main.py
-from core import MT5Client, get_logger, configure_logging_from_config
-from data import FeatureEngine, CUSUMFilter
-from strategies import PrimaryStrategy, MetaLabeler, AITradingLogic
-from risk import KellyRiskManager
-from execution import OrderManager
-```
-
-### ❌ FORMA ANTIGA (Verbosa):
-
-```python
-# main.py
-from core.mt5_client import MT5Client
-from core.logger import get_logger, configure_logging_from_config
-from data.features import FeatureEngine, CUSUMFilter
-from strategies.ai_logic import PrimaryStrategy, MetaLabeler, AITradingLogic
-from risk.manager import KellyRiskManager
-from execution.order_manager import OrderManager
-```
-
----
-
-## 🚀 Fluxo de Uso Recomendado
-
-```bash
-# 1. Setup inicial
-cd trading_bot
-python -m venv venv
-source venv/bin/activate  # Linux/Mac
-pip install -r requirements.txt
-
-# 2. Configurar credenciais
-nano config/settings.json  # Edite login, password, server
-
-# 3. Validar sistema
-python diagnostic.py
-
-# 4. Treinar meta-modelo
-python train_model.py
-
-# 5. Executar robô
-python main.py
-```
-
----
-
-## 📦 Arquivos Gerados em Runtime
-
-Durante a execução, o sistema cria automaticamente:
-
-```
-trading_bot/
-├── models/
-│   └── meta_classifier.pkl          # ← Gerado após train_model.py
-│
-└── logs/
-    ├── trading_bot.log               # ← Log atual
-    ├── trading_bot.log.1             # ← Backup 1
-    ├── trading_bot.log.2             # ← Backup 2
-    ├── trading_bot.log.3             # ← Backup 3
-    ├── trading_bot.log.4             # ← Backup 4
-    └── trading_bot.log.5             # ← Backup 5 (mais antigo)
-```
-
----
-
-## 🔒 .gitignore (Não Versionar)
-
-```gitignore
-# Logs
-logs/
-
-# Modelos treinados
-models/*.pkl
-
-# Configurações sensíveis
-config/settings.json
-
-# Python cache
-__pycache__/
-*.pyc
-```
-
-**Mantenha no Git:**
-- `config/settings_conservative.json` (template)
-- Todo código-fonte
-- Documentação
-- `requirements.txt`
-
----
-
-## 📈 Tamanho Aproximado por Componente
-
-```
-core/          → ~800 linhas   (Infraestrutura)
-data/          → ~600 linhas   (Features + CUSUM)
-strategies/    → ~700 linhas   (IA + Meta-Labeling)
-execution/     → ~500 linhas   (Ordens ECN)
-risk/          → ~400 linhas   (Kelly + Validação)
-main.py        → ~400 linhas   (Orquestrador)
-Scripts        → ~500 linhas   (train + diagnostic)
-───────────────────────────────
-TOTAL          → ~3.900 linhas
-```
-
----
-
-## ✨ Resumo Visual
-
-```
-🌳 trading_bot/
-   ├── 📁 Core        (Infraestrutura base)
-   ├── 📁 Data        (Features quantitativas)
-   ├── 📁 Strategies  (Inteligência artificial)
-   ├── 📁 Execution   (Ordens ao broker)
-   ├── 📁 Risk        (Gestão científica de risco)
-   ├── 📁 Models      (ML treinados)
-   ├── 📁 Logs        (Auditoria)
-   └── 📁 Config      (Parâmetros)
-```
-
----
-
-**Sistema completo, modular, profissional e pronto para produção!** 🚀
+## 🔒 Governança de Arquivos e Segurança (`.gitignore`)
+
+Arquivos **nunca versionados** no Git:
+- `.env` — Credenciais reais do MetaTrader 5 e token do Telegram;
+- `logs/` — Logs operacionais rotativos e exportações locais de backtest;
+- `models/*.pkl` — Binários serializados treinados localmente;
+- `venv/` / `.venv/` e `__pycache__/` — Ambientes virtuais e bytecode Python.
+
+Arquivos **versionados com segurança**:
+- `.env.example` — Modelo limpo de variáveis de ambiente;
+- `config/settings.json` e `config/settings_conservative.json` — Parâmetros quantitativos e operacionais sem segredos;
+- Todo o código-fonte, suíte `tests/`, pipeline `.github/workflows/ci.yml` e documentação.

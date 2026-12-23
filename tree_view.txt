@@ -4,9 +4,12 @@
 
 Trading-Bot/                                 📦 Raiz do Projeto
 │
+├── 📁 .github/workflows/                    🔄 INTEGRAÇÃO CONTÍNUA (CI)
+│   └── ci.yml                               ← GitHub Actions (pytest + smoke backtest)
+│
 ├── 📁 backtesting/                          📈 BACKTESTING WALK-FORWARD
-│   ├── __init__.py                          ← API: WalkForwardBacktester
-│   └── engine.py                            ← Simulador OOS com custos reais
+│   ├── __init__.py                          ← API: WalkForwardBacktester, BacktestConfig
+│   └── engine.py                            ← Simulador OOS com custos ECN reais
 │
 ├── 📁 config/                               ⚙️ CONFIGURAÇÕES (SEM SEGREDOS)
 │   ├── settings.json                        ← Perfil padrão M15
@@ -21,27 +24,37 @@ Trading-Bot/                                 📦 Raiz do Projeto
 │   └── telegram.py                          ← Painel operacional Telegram
 │
 ├── 📁 data/                                 📊 ENGENHARIA QUANTITATIVA
-│   ├── __init__.py                          ← API: FeatureEngine, CUSUMFilter
-│   └── features.py                          ← 29 features estacionárias + Triple Barrier
+│   ├── __init__.py                          ← API: FeatureEngine, CUSUMFilter, BarrierLabeler
+│   └── features.py                          ← 29 features estacionárias + Triple-Barrier
 │
 ├── 📁 strategies/                           🤖 INTELIGÊNCIA ARTIFICIAL CALIBRADA
-│   ├── __init__.py                          ← API: PrimaryStrategy, MetaLabeler
+│   ├── __init__.py                          ← API: PrimaryStrategy, MetaLabeler, AITradingLogic
 │   └── ai_logic.py                          ← Estratégia + RF Calibrado (BUY/SELL)
 │
 ├── 📁 execution/                            💼 EXECUÇÃO ECN/STP
 │   ├── __init__.py                          ← API: OrderManager
-│   └── order_manager.py                     ← Normalização de digits/stops + filling
+│   └── order_manager.py                     ← Normalização de digits/stops + filling + Break-Even
 │
 ├── 📁 risk/                                 🛡️ RISCO DE PORTFÓLIO
 │   ├── __init__.py                          ← API: KellyRiskManager
-│   └── manager.py                           ← Kelly, margem, correlação USD e circuit breaker
+│   └── manager.py                           ← Kelly, margem, correlação FX e circuit breaker
 │
 ├── 📁 tests/                                🧪 QUALIDADE E AUDITORIA
 │   └── test_trading_bot.py                  ← 15 testes unitários e de integração (pytest)
 │
+├── 📁 DOCUMENTAÇÃO/                         📚 GUIAS TÉCNICOS DETALHADOS
+│   ├── README.md                            ← Resumo da documentação v5.0
+│   ├── QUICKSTART.md                        ← Guia rápido em 5 minutos
+│   ├── ARCHITECTURE.md                      ← Arquitetura técnica e fluxo assíncrono
+│   ├── PROJECT_STRUCTURE.md                 ← Organização de módulos e estatísticas
+│   ├── BEST_PRACTICES.md                    ← Governança de risco e produção
+│   └── INIT_FILES_EXPLAINED.md              ← Padrão de pacotes e exports (__all__)
+│
+├── 📄 README.md                             📖 Vitrine principal do repositório
 ├── 📄 .env.example                          🔐 Template seguro de credenciais locais
 ├── 📄 backtest.py                           🏁 CLI do Backtester (MT5 / CSV / Sintético)
 ├── 📄 diagnostic.py                         🩺 Validador de ambiente e permissões MT5
 ├── 📄 main.py                               🚀 Orquestrador principal ao vivo
 ├── 📄 train_model.py                        🧠 Treino multi-símbolo não bloqueante
+├── 📄 pytest.ini                            ⚙️ Configuração do pytest
 └── 📄 requirements.txt                      📋 Dependências Python
